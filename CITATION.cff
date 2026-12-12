@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "basal: Embedded Online Consequence-Learning & Action-Value Critic Engine on CPU"
+message: "If you use basal in research or production systems, please cite it using these metadata."
+type: software
+authors:
+  - family-names: Bondarev
+    given-names: Nikita
+repository-code: "https://github.com/gohaisee/basal"
+url: "https://gohaisee.github.io/basal/"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-30"
+keywords:
+  - reinforcement-learning
+  - contextual-bandits
+  - off-policy-evaluation
+  - rust
+  - webassembly
+  - ai-agents

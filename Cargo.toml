@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/basal-core",
+    "crates/basal-capi",
+    "crates/basal-wasm",
+    "crates/basal-cli",
+    "crates/basal-bench",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["Nikita Bondarev"]
+repository = "https://github.com/gohaisee/basal"
+homepage = "https://gohaisee.github.io/basal/"
+rust-version = "1.89"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.basal-wasm]
+opt-level = "z"
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true
+codegen-units = 1
