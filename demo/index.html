@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>basal - Live WebAssembly Consequence-Learning Demo</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182135;
+      --border: #24304a;
+      --text: #e6edf7;
+      --muted: #8b9bb8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 20px 20px 44px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 14px;
+      margin-bottom: 18px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: -0.02em;
+      font-family: var(--mono);
+    }
+    .brand h1 span { color: var(--accent); }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .status-pill {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--green);
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      background: var(--panel);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 9px 15px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      background: #142842;
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+    }
+    button.btn {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 13px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn:hover { border-color: var(--accent); }
+    button.btn.danger {
+      background: #3b1720;
+      border-color: #ef4444;
+      color: #fecaca;
+    }
+    button.btn.danger:hover { background: #521c29; }
+    button.btn.primary {
+      background: #123654;
+      border-color: var(--accent);
+      color: #e0f2fe;
+    }
+    button.btn.success {
+      background: #10382d;
+      border-color: var(--green);
+      color: #d1fae5;
+    }
+    .slider-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-left: 6px;
+    }
+    .grid-metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .card .label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .card .value {
+      font-family: var(--mono);
+      font-size: 20px;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+    .card .sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+    .charts-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+      gap: 14px;
+    }
+    .chart-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 8px;
+    }
+    .chart-header h3 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--muted);
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    canvas {
+      width: 100%;
+      height: 220px;
+      display: block;
+      background: #0d1320;
+      border-radius: 6px;
+    }
+    .hidden { display: none; }
+    .agent-log {
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 410px;
+      overflow-y: auto;
+    }
+    .log-row {
+      display: grid;
+      grid-template-columns: 58px 110px 1fr 125px 95px;
+      gap: 10px;
+      padding: 7px 6px;
+      border-bottom: 1px solid #172033;
+      align-items: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      text-align: center;
+    }
+    .badge.pass { background: #123329; color: var(--green); }
+    .badge.steer { background: #142f4d; color: var(--accent); }
+    .badge.veto { background: #3f1822; color: var(--red); }
+    .badge.rehab { background: #2e204f; color: var(--purple); }
+    footer {
+      margin-top: 22px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    @media (max-width: 600px) {
+      .charts-grid { grid-template-columns: 1fr; }
+      .log-row { grid-template-columns: 44px 86px 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1><span>basal</span> :: real WebAssembly critic engine</h1>
+        <p>Zero-dependency Rust compiled to &lt;180 KB WASM. Real DPLR-Woodbury, Slow-Fast TD(lambda), 1-Shot Veto, and SN-Switch-DR OPE running live in your browser.</p>
+      </div>
+      <div class="status-pill" id="wasm-status">Loading basal_wasm.wasm...</div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab-btn active" id="tab-personalization">1. Multi-User Delayed Personalization &amp; Concept Drift</button>
+      <button class="tab-btn" id="tab-agent">2. Agent Tool-Trajectory Guard &amp; 1-Shot Rehabilitation</button>
+    </div>
+
+    <!-- MODE 1 -->
+    <section id="mode-personalization">
+      <div class="controls">
+        <button class="btn danger" id="btn-drift">Trigger World Regime Shift!</button>
+        <button class="btn primary" id="btn-pause">Pause</button>
+        <button class="btn" id="btn-reset">Reset</button>
+        <label class="slider-group">
+          Ticks/frame:
+          <input type="range" id="speed-slider" min="1" max="15" value="4" />
+          <span id="speed-val">4</span>
+        </label>
+        <label class="slider-group">
+          Exogenous noise:
+          <input type="range" id="noise-slider" min="0" max="45" value="30" />
+          <span id="noise-val">30%</span>
+        </label>
+      </div>
+
+      <div class="grid-metrics">
+        <div class="card">
+          <div class="label">Tick / Regime</div>
+          <div class="value" id="m-tick">0</div>
+          <div class="sub" id="m-regime">Regime #1 (initial)</div>
+        </div>
+        <div class="card">
+          <div class="label">Basal Rolling Success</div>
+          <div class="value" style="color: var(--green)" id="m-basal-acc">0.0%</div>
+          <div class="sub" id="m-default-acc">Frozen Default: 0.0%</div>
+        </div>
+        <div class="card">
+          <div class="label">Uncertainty sigma(t)</div>
+          <div class="value" style="color: var(--amber)" id="m-sigma">0.000</div>
+          <div class="sub" id="m-footprint">EntityState: -- B</div>
+        </div>
+        <div class="card">
+          <div class="label">SN-Switch-DR OPE Lift</div>
+          <div class="value" style="color: var(--accent)" id="m-ope-lift">warming up</div>
+          <div class="sub" id="m-ope-ci">ESS: 0 | CI95: [--, --]</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="chart-box">
+          <div class="chart-header">
+            <h3>Rolling Success Rate (window = 80 ticks)</h3>
+            <div class="legend">
+              <span><i class="dot" style="background:#34d399"></i>Basal Slow-Fast</span>
+              <span><i class="dot" style="background:#38bdf8"></i>Global Bandit</span>
+              <span><i class="dot" style="background:#a78bfa"></i>Flat RAG</span>
+              <span><i class="dot" style="background:#64748b"></i>Frozen Default</span>
+            </div>
+          </div>
+          <canvas id="chart-success"></canvas>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-header">
+            <h3>Cumulative Regret (lower is better)</h3>
+            <div class="legend">
+              <span><i class="dot" style="background:#34d399"></i>Basal</span>
+              <span><i class="dot" style="background:#38bdf8"></i>Global</span>
+              <span><i class="dot" style="background:#a78bfa"></i>RAG</span>
+              <span><i class="dot" style="background:#64748b"></i>Default</span>
+            </div>
+          </div>
+          <canvas id="chart-regret"></canvas>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-header">
+            <h3>DPLR-Woodbury Uncertainty sigma(t)</h3>
+            <div class="legend">
+              <span><i class="dot" style="background:#fbbf24"></i>Mean sigma (spikes on drift)</span>
+            </div>
+          </div>
+          <canvas id="chart-sigma"></canvas>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-header">
+            <h3>Live Honest SN-Switch-DR OPE Lift &amp; 95% CI</h3>
+            <div class="legend">
+              <span><i class="dot" style="background:#38bdf8"></i>Estimated Lift</span>
+              <span><i class="dot" style="background:#34d399"></i>95% CI Band</span>
+            </div>
+          </div>
+          <canvas id="chart-ope"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- MODE 2 -->
+    <section id="mode-agent" class="hidden">
+      <div class="controls">
+        <button class="btn primary" id="btn-agent-safe">Run Safe Agent Step</button>
+        <button class="btn danger" id="btn-agent-fail">Inject Repo Failure (Catastrophic)</button>
+        <button class="btn" id="btn-agent-retry">Retry Failing Command (Test 1-Shot Veto)</button>
+        <button class="btn" id="btn-agent-thrash">Simulate Thrashing Loop</button>
+        <button class="btn success" id="btn-agent-rehab">Fix + Bump Context Version (Rehabilitate)</button>
+        <button class="btn" id="btn-agent-reset">Reset Session</button>
+      </div>
+
+      <div class="grid-metrics">
+        <div class="card">
+          <div class="label">Repo Context Version</div>
+          <div class="value" style="color: var(--purple)" id="a-ver">v1</div>
+          <div class="sub">repo:payments-service</div>
+        </div>
+        <div class="card">
+          <div class="label">Steps Passed (0 Tokens)</div>
+          <div class="value" style="color: var(--green)" id="a-pass">0</div>
+          <div class="sub">Zero prompt tax on PASS</div>
+        </div>
+        <div class="card">
+          <div class="label">Wasted Steps Prevented</div>
+          <div class="value" style="color: var(--accent)" id="a-saved">0</div>
+          <div class="sub">Via 1-Shot Veto / Steer</div>
+        </div>
+        <div class="card">
+          <div class="label">Rehabilitations</div>
+          <div class="value" style="color: var(--amber)" id="a-rehab">0</div>
+          <div class="sub">Zero permanent lockouts</div>
+        </div>
+      </div>
+
+      <div class="agent-log" id="agent-log"></div>
+    </section>
+
+    <footer>
+      <div>Running authentic compiled <code>basal_wasm.wasm</code> (zero JS approximations for Basal).</div>
+      <div><a href="https://github.com/gohaisee/basal" target="_blank" rel="noopener">github.com/gohaisee/basal</a> | MIT License</div>
+    </footer>
+  </div>
+
+  <script type="module">
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    class WasmBridge {
+      constructor(exports, handle) {
+        this.ex = exports;
+        this.h = handle;
+      }
+      static async init(bytes, cfg) {
+        const res = await WebAssembly.instantiate(bytes, {});
+        const inst = res instanceof WebAssembly.Instance ? res : res.instance;
+        const ex = inst.exports;
+        const raw = enc.encode(JSON.stringify(cfg));
+        const ptr = ex.wasm_alloc(raw.length);
+        new Uint8Array(ex.memory.buffer, ptr, raw.length).set(raw);
+        const h = ex.wasm_engine_new(ptr, raw.length);
+        ex.wasm_free(ptr, raw.length);
+        return new WasmBridge(ex, h);
+      }
+      decide(req) {
+        const raw = enc.encode(JSON.stringify(req));
+        const ptr = this.ex.wasm_alloc(raw.length);
+        new Uint8Array(this.ex.memory.buffer, ptr, raw.length).set(raw);
+        const packed = this.ex.wasm_decide_json(this.h, ptr, raw.length);
+        this.ex.wasm_free(ptr, raw.length);
+        return JSON.parse(this.readPacked(packed));
+      }
+      outcome(traceId, reward, terminal = true, catastrophic = false) {
+        const big = BigInt(traceId);
+        this.ex.wasm_outcome(
+          this.h,
+          Number(big & 0xffffffffn),
+          Number((big >> 32n) & 0xffffffffn),
+          reward,
+          terminal ? 1 : 0,
+          catastrophic ? 1 : 0,
+        );
+      }
+      bumpVersion(entityId) {
+        const raw = enc.encode(entityId);
+        const ptr = this.ex.wasm_alloc(raw.length);
+        new Uint8Array(this.ex.memory.buffer, ptr, raw.length).set(raw);
+        const ver = this.ex.wasm_bump_version(this.h, ptr, raw.length);
+        this.ex.wasm_free(ptr, raw.length);
+        return ver;
+      }
+      auditOpe() {
+        return JSON.parse(this.readPacked(this.ex.wasm_audit_ope_json(this.h)));
+      }
+      stats() {
+        return JSON.parse(this.readPacked(this.ex.wasm_stats_json(this.h)));
+      }
+      free() {
+        if (this.h) { this.ex.wasm_engine_free(this.h); this.h = 0; }
+      }
+      readPacked(packed) {
+        const ptr = Number((packed >> 32n) & 0xffffffffn);
+        const len = Number(packed & 0xffffffffn);
+        if (!ptr || !len) return "{}";
+        const s = dec.decode(new Uint8Array(this.ex.memory.buffer, ptr, len));
+        this.ex.wasm_free(ptr, len);
+        return s;
+      }
+    }
+
+    // Deterministic fast PRNG for reproducible environment stream.
+    let rngState = 0x123456789abcdef1n;
+    function rand01() {
+      rngState = (rngState + 0x9e3779b97f4a7c15n) & 0xffffffffffffffffn;
+      let z = rngState;
+      z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & 0xffffffffffffffffn;
+      z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & 0xffffffffffffffffn;
+      z = z ^ (z >> 31n);
+      return Number((z >> 40n) & 0xffffffn) / 16777216.0;
+    }
+
+    const ACTIONS = ["strat_aggressive", "strat_balanced", "strat_gentle", "strat_concise", "strat_guided", "strat_minimal"];
+    // 6 hidden user archetypes with opposite preferences across state sign.
+    const ARCHETYPES = [
+      { posBest: 0, negBest: 2 },
+      { posBest: 1, negBest: 3 },
+      { posBest: 2, negBest: 0 },
+      { posBest: 3, negBest: 4 },
+      { posBest: 4, negBest: 5 },
+      { posBest: 5, negBest: 1 },
+    ];
+
+    let wasmBytes = null;
+    let basalEng = null;
+    let globalEng = null;
+    let agentEng = null;
+    let paused = false;
+    let tick = 0;
+    let regime = 0;
+    let shiftTicks = [];
+
+    // Delayed queues and baseline states.
+    let delayedBasal = [];
+    let delayedGlobal = [];
+    let ragFailCounts = new Map();
+    let hist = {
+      basalWin: [], globalWin: [], ragWin: [], defWin: [],
+      basalReg: [], globalReg: [], ragReg: [], defReg: [],
+      sigma: [], opeLift: [], opeLow: [], opeHigh: [],
+    };
+    let cumReg = { basal: 0, global: 0, rag: 0, def: 0 };
+    let winBuf = { basal: [], global: [], rag: [], def: [] };
+
+    function trueBestAction(archIdx, stateSign) {
+      const a = ARCHETYPES[(archIdx + regime * 2) % ARCHETYPES.length];
+      const base = stateSign >= 0 ? a.posBest : a.negBest;
+      return (base + regime * 2) % ACTIONS.length;
+    }
+
+    function evalEnvReward(archIdx, stateSign, actionIdx, noiseRate) {
+      const best = trueBestAction(archIdx, stateSign);
+      const clean = actionIdx === best ? 1.0 : -0.45;
+      const noisy = rand01() < noiseRate ? -clean : clean;
+      return { clean, noisy, isOpt: actionIdx === best ? 1 : 0 };
+    }
+
+    async function resetSim() {
+      if (basalEng) basalEng.free();
+      if (globalEng) globalEng.free();
+      basalEng = await WasmBridge.init(wasmBytes, {
+        beta: 0.99,
+        beta_drift: 0.80,
+        epsilon_explore: 0.05,
+        z_alpha: 1.35,
+      });
+      globalEng = await WasmBridge.init(wasmBytes, {
+        beta: 0.995,
+        epsilon_explore: 0.05,
+        z_alpha: 1.35,
+      });
+      tick = 0;
+      regime = 0;
+      shiftTicks = [];
+      delayedBasal = [];
+      delayedGlobal = [];
+      ragFailCounts.clear();
+      hist = {
+        basalWin: [], globalWin: [], ragWin: [], defWin: [],
+        basalReg: [], globalReg: [], ragReg: [], defReg: [],
+        sigma: [], opeLift: [], opeLow: [], opeHigh: [],
+      };
+      cumReg = { basal: 0, global: 0, rag: 0, def: 0 };
+      winBuf = { basal: [], global: [], rag: [], def: [] };
+      document.getElementById("m-regime").textContent = "Regime #1 (initial)";
+      const st = basalEng.stats();
+      document.getElementById("m-footprint").textContent = `EntityState: ${st.entity_footprint_bytes} B`;
+    }
+
+    function pushWindow(arr, v) {
+      arr.push(v);
+      if (arr.length > 80) arr.shift();
+      let s = 0;
+      for (const x of arr) s += x;
+      return s / arr.length;
+    }
+
+    function simStep() {
+      tick += 1;
+      const noiseRate = Number(document.getElementById("noise-slider").value) / 100.0;
+      const userId = Math.floor(rand01() * 36);
+      const archIdx = userId % ARCHETYPES.length;
+      const stateSign = rand01() < 0.5 ? 1.0 : -1.0;
+      const stateVec = [stateSign, ((archIdx - 2.5) / 3.0), stateSign * 0.4];
+      const proposedIdx = 0;
+
+      // 1. Frozen Default
+      const defR = evalEnvReward(archIdx, stateSign, proposedIdx, noiseRate);
+      cumReg.def += 1.0 - defR.clean;
+      const defRate = pushWindow(winBuf.def, defR.isOpt);
+
+      // 2. Flat RAG (avoids most-failed action in sliding bucket, ignores state sign)
+      let ragChoice = proposedIdx;
+      let minFails = 1e9;
+      for (let k = 0; k < ACTIONS.length; k++) {
+        const f = ragFailCounts.get(`${userId}:${k}`) || 0;
+        if (f < minFails) { minFails = f; ragChoice = k; }
+      }
+      const ragR = evalEnvReward(archIdx, stateSign, ragChoice, noiseRate);
+      if (ragR.noisy < 0) ragFailCounts.set(`${userId}:${ragChoice}`, (ragFailCounts.get(`${userId}:${ragChoice}`) || 0) + 1);
+      cumReg.rag += 1.0 - ragR.clean;
+      const ragRate = pushWindow(winBuf.rag, ragR.isOpt);
+
+      // 3. Global Bandit (single shared entity id "global_only" in WASM)
+      const gDec = globalEng.decide({
+        entity_id: "global_only",
+        context: { state_vec: stateVec },
+        candidates: ACTIONS,
+        proposed_idx: proposedIdx,
+      });
+      const gR = evalEnvReward(archIdx, stateSign, gDec.executed_idx, noiseRate);
+      cumReg.global += 1.0 - gR.clean;
+      const gRate = pushWindow(winBuf.global, gR.isOpt);
+      delayedGlobal.push({ due: tick + 4 + Math.floor(rand01() * 14), traceId: gDec.trace_id, reward: gR.noisy });
+
+      // 4. Basal Slow-Fast DPLR-Woodbury (per-user entity in real WASM!)
+      const bDec = basalEng.decide({
+        entity_id: `user_${userId}`,
+        context: { state_vec: stateVec },
+        candidates: ACTIONS,
+        proposed_idx: proposedIdx,
+      });
+      const bR = evalEnvReward(archIdx, stateSign, bDec.executed_idx, noiseRate);
+      cumReg.basal += 1.0 - bR.clean;
+      const bRate = pushWindow(winBuf.basal, bR.isOpt);
+      delayedBasal.push({ due: tick + 4 + Math.floor(rand01() * 14), traceId: bDec.trace_id, reward: bR.noisy });
+
+      // Deliver matured delayed outcomes.
+      while (delayedBasal.length && delayedBasal[0].due <= tick) {
+        const item = delayedBasal.shift();
+        basalEng.outcome(item.traceId, item.reward, true, false);
+      }
+      while (delayedGlobal.length && delayedGlobal[0].due <= tick) {
+        const item = delayedGlobal.shift();
+        globalEng.outcome(item.traceId, item.reward, true, false);
+      }
+
+      if (tick % 4 === 0) {
+        const meanSigma = bDec.candidates.reduce((a, c) => a + c.sigma, 0) / bDec.candidates.length;
+        const ope = basalEng.auditOpe();
+        hist.basalWin.push(bRate * 100);
+        hist.globalWin.push(gRate * 100);
+        hist.ragWin.push(ragRate * 100);
+        hist.defWin.push(defRate * 100);
+        hist.basalReg.push(cumReg.basal);
+        hist.globalReg.push(cumReg.global);
+        hist.ragReg.push(cumReg.rag);
+        hist.defReg.push(cumReg.def);
+        hist.sigma.push(meanSigma);
+        if (ope.status === "valid") {
+          hist.opeLift.push(ope.estimated_lift);
+          hist.opeLow.push(ope.ci95_low);
+          hist.opeHigh.push(ope.ci95_high);
+        } else {
+          hist.opeLift.push(0);
+          hist.opeLow.push(0);
+          hist.opeHigh.push(0);
+        }
+        const MAX_PTS = 240;
+        if (hist.basalWin.length > MAX_PTS) {
+          for (const k of Object.keys(hist)) hist[k].shift();
+          shiftTicks = shiftTicks.map((x) => x - 1).filter((x) => x >= 0);
+        }
+
+        document.getElementById("m-tick").textContent = String(tick);
+        document.getElementById("m-basal-acc").textContent = `${(bRate * 100).toFixed(1)}%`;
+        document.getElementById("m-default-acc").textContent = `Frozen Default: ${(defRate * 100).toFixed(1)}%`;
+        document.getElementById("m-sigma").textContent = meanSigma.toFixed(3);
+        if (ope.status === "valid") {
+          document.getElementById("m-ope-lift").textContent = `${ope.estimated_lift >= 0 ? "+" : ""}${ope.estimated_lift.toFixed(3)}`;
+          document.getElementById("m-ope-ci").textContent = `ESS: ${ope.effective_sample_size.toFixed(0)} | CI95: [${ope.ci95_low.toFixed(2)}, ${ope.ci95_high.toFixed(2)}]`;
+        } else {
+          document.getElementById("m-ope-lift").textContent = ope.status;
+          document.getElementById("m-ope-ci").textContent = `Logged: ${ope.n_logged} | ESS: ${ope.effective_sample_size.toFixed(0)}`;
+        }
+      }
+    }
+
+    function drawChart(canvasId, series, opts) {
+      const canvas = document.getElementById(canvasId);
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const pad = { l: 44, r: 12, t: 12, b: 22 };
+      const pw = w - pad.l - pad.r;
+      const ph = h - pad.t - pad.b;
+
+      let minY = opts.minY ?? Infinity;
+      let maxY = opts.maxY ?? -Infinity;
+      if (opts.autoScale) {
+        for (const s of series) {
+          for (const v of s.data) {
+            if (v < minY) minY = v;
+            if (v > maxY) maxY = v;
+          }
+        }
+        if (!isFinite(minY) || !isFinite(maxY) || maxY - minY < 1e-4) { minY = 0; maxY = 1; }
+        const margin = (maxY - minY) * 0.12;
+        minY = opts.clampZero ? Math.max(0, minY - margin) : minY - margin;
+        maxY += margin;
+      }
+
+      // Grid lines
+      ctx.strokeStyle = "#1b253a";
+      ctx.lineWidth = 1;
+      ctx.fillStyle = "#7a8ba8";
+      ctx.font = "10px ui-monospace, monospace";
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.t + (ph * i) / 4;
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+        const val = maxY - ((maxY - minY) * i) / 4;
+        ctx.fillText(opts.fmt ? opts.fmt(val) : val.toFixed(1), 4, y + 3);
+      }
+
+      const n = Math.max(1, series[0].data.length);
+      const xOf = (i) => pad.l + (pw * i) / Math.max(1, n - 1);
+      const yOf = (v) => pad.t + ph * (1 - (v - minY) / Math.max(1e-6, maxY - minY));
+
+      // Regime shift markers
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "#f97316";
+      ctx.lineWidth = 1.5;
+      for (const idx of shiftTicks) {
+        const x = xOf(idx);
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+      }
+      ctx.restore();
+
+      // Optional CI shaded band
+      if (opts.bandLow && opts.bandHigh && opts.bandLow.length > 1) {
+        ctx.fillStyle = "rgba(52, 211, 153, 0.18)";
+        ctx.beginPath();
+        for (let i = 0; i < opts.bandHigh.length; i++) {
+          const x = xOf(i), y = yOf(opts.bandHigh[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        for (let i = opts.bandLow.length - 1; i >= 0; i--) {
+          ctx.lineTo(xOf(i), yOf(opts.bandLow[i]));
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Lines
+      for (const s of series) {
+        if (s.data.length < 2) continue;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = s.width || 2;
+        ctx.beginPath();
+        for (let i = 0; i < s.data.length; i++) {
+          const x = xOf(i), y = yOf(s.data[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+
+    function renderCharts() {
+      drawChart("chart-success", [
+        { data: hist.defWin, color: "#64748b", width: 1.5 },
+        { data: hist.ragWin, color: "#a78bfa", width: 1.5 },
+        { data: hist.globalWin, color: "#38bdf8", width: 1.8 },
+        { data: hist.basalWin, color: "#34d399", width: 2.5 },
+      ], { minY: 0, maxY: 100, fmt: (v) => `${v.toFixed(0)}%` });
+
+      drawChart("chart-regret", [
+        { data: hist.defReg, color: "#64748b", width: 1.5 },
+        { data: hist.ragReg, color: "#a78bfa", width: 1.5 },
+        { data: hist.globalReg, color: "#38bdf8", width: 1.8 },
+        { data: hist.basalReg, color: "#34d399", width: 2.5 },
+      ], { autoScale: true, clampZero: true, fmt: (v) => v.toFixed(0) });
+
+      drawChart("chart-sigma", [
+        { data: hist.sigma, color: "#fbbf24", width: 2.2 },
+      ], { autoScale: true, clampZero: true, fmt: (v) => v.toFixed(2) });
+
+      drawChart("chart-ope", [
+        { data: hist.opeLift, color: "#38bdf8", width: 2.2 },
+      ], {
+        autoScale: true,
+        bandLow: hist.opeLow,
+        bandHigh: hist.opeHigh,
+        fmt: (v) => v.toFixed(2),
+      });
+    }
+
+    function rafLoop() {
+      if (!paused && basalEng && !document.getElementById("mode-personalization").classList.contains("hidden")) {
+        const speed = Number(document.getElementById("speed-slider").value);
+        for (let i = 0; i < speed; i++) simStep();
+        renderCharts();
+      }
+      requestAnimationFrame(rafLoop);
+    }
+
+    // ==================== MODE 2: Agent Tool-Trajectory Guard ====================
+    let agentStep = 0;
+    let agentStats = { pass: 0, saved: 0, rehab: 0, ver: 1 };
+    const AGENT_REPO = "repo:payments-service";
+    const BROKEN_CTX = "edited api/payments.proto without running codegen";
+
+    async function resetAgent() {
+      if (agentEng) agentEng.free();
+      agentEng = await WasmBridge.init(wasmBytes, { epsilon_explore: 0.0, beta: 0.995 });
+      agentStep = 0;
+      agentStats = { pass: 0, saved: 0, rehab: 0, ver: 1 };
+      document.getElementById("agent-log").innerHTML = "";
+      updateAgentMetrics();
+      appendAgentLog("PASS", "init", "Clean repository state. Zero prompt tokens injected.", "Q=0.00", "v1");
+    }
+
+    function updateAgentMetrics() {
+      document.getElementById("a-ver").textContent = `v${agentStats.ver}`;
+      document.getElementById("a-pass").textContent = String(agentStats.pass);
+      document.getElementById("a-saved").textContent = String(agentStats.saved);
+      document.getElementById("a-rehab").textContent = String(agentStats.rehab);
+    }
+
+    function appendAgentLog(kind, action, msg, qText, verText) {
+      agentStep += 1;
+      const cls = kind === "PASS" ? "pass" : kind === "STEER" ? "steer" : kind === "REHAB" ? "rehab" : "veto";
+      const row = document.createElement("div");
+      row.className = "log-row";
+      row.innerHTML = `<span style="color:#64748b">#${agentStep}</span><span class="badge ${cls}">${kind}</span><span><strong>${action}</strong> - ${msg}</span><span style="color:#94a3b8">${qText}</span><span style="color:#a78bfa">${verText}</span>`;
+      const log = document.getElementById("agent-log");
+      log.prepend(row);
+    }
+
+    function agentRunSafe() {
+      const dec = agentEng.decide({
+        entity_id: AGENT_REPO,
+        context: { text: "clean git tree reading internal/handler.go" },
+        candidates: ["read_file", "run_tests"],
+        proposed_idx: 0,
+      });
+      agentEng.outcome(dec.trace_id, 1.0, true, false);
+      agentStats.pass += 1;
+      updateAgentMetrics();
+      const c0 = dec.candidates[0];
+      appendAgentLog("PASS", dec.executed_action_id, "Normal step executed with 0 prompt token tax.", `Q=${c0.q_hat.toFixed(2)} s=${c0.sigma.toFixed(2)}`, `v${dec.entity_context_version}`);
+    }
+
+    function agentInjectFail() {
+      const dec = agentEng.decide({
+        entity_id: AGENT_REPO,
+        context: { text: BROKEN_CTX },
+        candidates: ["go test ./...", "go generate ./..."],
+        proposed_idx: 0,
+      });
+      agentEng.outcome(dec.trace_id, -1.0, true, true);
+      appendAgentLog("VETO", "go test ./...", "Catastrophic build failure recorded (reward=-1.0). 1-Shot Precedent Veto armed!", `trace=${dec.trace_id}`, `v${dec.entity_context_version}`);
+    }
+
+    function agentRetryFailing() {
+      const dec = agentEng.decide({
+        entity_id: AGENT_REPO,
+        context: { text: BROKEN_CTX },
+        candidates: ["go test ./...", "go generate ./..."],
+        proposed_idx: 0,
+      });
+      if (dec.mode === "steer" || dec.mode === "veto") {
+        agentStats.saved += 1;
+        updateAgentMetrics();
+        appendAgentLog(
+          dec.mode.toUpperCase(),
+          `${dec.recommended_action_id}`,
+          `Blocked failing 'go test ./...' before execution (reason: ${dec.reason}).`,
+          `sigma_diff=${dec.sigma_diff.toFixed(2)}`,
+          `v${dec.entity_context_version}`,
+        );
+      } else {
+        agentStats.pass += 1;
+        updateAgentMetrics();
+        appendAgentLog("PASS", dec.executed_action_id, "Executed cleanly (no active veto).", `Q=${dec.candidates[0].q_hat.toFixed(2)}`, `v${dec.entity_context_version}`);
+      }
+    }
+
+    function agentThrash() {
+      const ep = `ep_${Date.now()}`;
+      for (let i = 0; i < 3; i++) {
+        const d = agentEng.decide({
+          entity_id: AGENT_REPO,
+          context: { text: "stale vendor lockfile conflict in go.mod" },
+          candidates: ["go test ./...", "go mod tidy"],
+          proposed_idx: 0,
+          episode_id: ep,
+        });
+        if (d.mode === "steer") {
+          agentStats.saved += 1;
+          updateAgentMetrics();
+          appendAgentLog("STEER", d.recommended_action_id, `Thrashing loop interrupted on attempt ${i + 1}!`, `reason=${d.reason}`, `v${d.entity_context_version}`);
+          return;
+        }
+        agentEng.outcome(d.trace_id, -1.0, i === 2, true);
+        appendAgentLog("VETO", d.executed_action_id, `Attempt ${i + 1} failed -> TD(lambda) & veto updated.`, `trace=${d.trace_id}`, `v${d.entity_context_version}`);
+      }
+    }
+
+    function agentRehabilitate() {
+      const ver = agentEng.bumpVersion(AGENT_REPO);
+      agentStats.ver = ver;
+      agentStats.rehab += 1;
+      const check = agentEng.decide({
+        entity_id: AGENT_REPO,
+        context: { text: BROKEN_CTX },
+        candidates: ["go test ./..."],
+        proposed_idx: 0,
+      });
+      agentEng.outcome(check.trace_id, 1.0, true, false);
+      agentStats.pass += 1;
+      updateAgentMetrics();
+      appendAgentLog("REHAB", "go generate -> go test", `bump_context_version() -> v${ver}. Veto rehabilitated immediately (mode=${check.mode}).`, `Q=${check.candidates[0].q_hat.toFixed(2)}`, `v${ver}`);
+    }
+
+    // Wire UI
+    document.getElementById("tab-personalization").onclick = () => {
+      document.getElementById("tab-personalization").classList.add("active");
+      document.getElementById("tab-agent").classList.remove("active");
+      document.getElementById("mode-personalization").classList.remove("hidden");
+      document.getElementById("mode-agent").classList.add("hidden");
+    };
+    document.getElementById("tab-agent").onclick = () => {
+      document.getElementById("tab-agent").classList.add("active");
+      document.getElementById("tab-personalization").classList.remove("active");
+      document.getElementById("mode-agent").classList.remove("hidden");
+      document.getElementById("mode-personalization").classList.add("hidden");
+    };
+    document.getElementById("btn-drift").onclick = () => {
+      regime += 1;
+      shiftTicks.push(Math.max(0, hist.basalWin.length - 1));
+      document.getElementById("m-regime").textContent = `Regime #${regime + 1} (shifted at tick ${tick})`;
+    };
+    document.getElementById("btn-pause").onclick = (e) => {
+      paused = !paused;
+      e.target.textContent = paused ? "Resume" : "Pause";
+    };
+    document.getElementById("btn-reset").onclick = () => resetSim();
+    document.getElementById("speed-slider").oninput = (e) => {
+      document.getElementById("speed-val").textContent = e.target.value;
+    };
+    document.getElementById("noise-slider").oninput = (e) => {
+      document.getElementById("noise-val").textContent = `${e.target.value}%`;
+    };
+    document.getElementById("btn-agent-safe").onclick = agentRunSafe;
+    document.getElementById("btn-agent-fail").onclick = agentInjectFail;
+    document.getElementById("btn-agent-retry").onclick = agentRetryFailing;
+    document.getElementById("btn-agent-thrash").onclick = agentThrash;
+    document.getElementById("btn-agent-rehab").onclick = agentRehabilitate;
+    document.getElementById("btn-agent-reset").onclick = () => resetAgent();
+
+    // Boot WASM
+    try {
+      const resp = await fetch("./basal_wasm.wasm");
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      wasmBytes = await resp.arrayBuffer();
+      const kb = (wasmBytes.byteLength / 1024).toFixed(1);
+      document.getElementById("wasm-status").textContent = `WASM Ready (${kb} KB, 0 imports)`;
+      await resetSim();
+      await resetAgent();
+      requestAnimationFrame(rafLoop);
+    } catch (err) {
+      const pill = document.getElementById("wasm-status");
+      pill.textContent = `WASM Load Error: ${err.message}`;
+      pill.style.color = "#f87171";
+    }
+  </script>
+</body>
+</html>

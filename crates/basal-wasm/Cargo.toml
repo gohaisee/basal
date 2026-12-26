@@ -1,0 +1,15 @@
+[package]
+name = "basal-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-import WebAssembly bridge for basal-core"
+
+[lib]
+name = "basal_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+basal-core = { path = "../basal-core" }
