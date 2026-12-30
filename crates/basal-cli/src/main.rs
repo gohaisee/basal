@@ -15,7 +15,7 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
     let args: Vec<String> = env::args().collect();

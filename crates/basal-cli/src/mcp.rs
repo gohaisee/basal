@@ -58,7 +58,7 @@ pub fn run_mcp_stdio(mut engine: Engine) -> basal_core::Result<()> {
                         "serverInfo".into(),
                         JsonValue::Object(vec![
                             ("name".into(), JsonValue::String("basal".into())),
-                            ("version".into(), JsonValue::String("1.1.0".into())),
+                            ("version".into(), JsonValue::String(env!("CARGO_PKG_VERSION").into())),
                         ]),
                     ),
                 ]),
