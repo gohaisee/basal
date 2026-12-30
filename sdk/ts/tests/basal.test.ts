@@ -127,4 +127,33 @@ describe("BasalWasmEngine live smoke and math invariants", () => {
       engine.close();
     }
   });
+
+  test("v1.1.0 presets, array-of-pairs scalars, and max_pending_traces work in WASM", async () => {
+    const engine = await BasalWasmEngine.fromBytes(loadWasmBytes(), {
+      preset: "router",
+      max_pending_traces: 64,
+    });
+    try {
+      for (let i = 0; i < 90; i++) {
+        const d = engine.decide({
+          entity_id: "wasm_v110",
+          context: {
+            text: "client=ios_18.4 tier=pro",
+            scalars: [
+              ["fatigue", 0.4],
+              ["streak", 3.0],
+            ],
+          },
+          candidates: ["a", "b"],
+          proposed_idx: 0,
+        });
+        expect(d.candidates.length).toBe(2);
+      }
+      const st = engine.stats();
+      expect(st.pending_traces).toBeLessThanOrEqual(64);
+      expect(st.evicted_pending_traces).toBeGreaterThanOrEqual(26);
+    } finally {
+      engine.close();
+    }
+  });
 });

@@ -98,6 +98,7 @@ type Stats struct {
 	HotEntities          int    `json:"hot_entities"`
 	LoadedShards         int    `json:"loaded_shards"`
 	PendingTraces        int    `json:"pending_traces"`
+	EvictedPendingTraces uint64 `json:"evicted_pending_traces"`
 	OpeSamples           int    `json:"ope_samples"`
 	GlobalUpdates        uint64 `json:"global_updates"`
 	TotalDecisions       uint64 `json:"total_decisions"`

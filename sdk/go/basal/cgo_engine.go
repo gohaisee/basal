@@ -107,14 +107,22 @@ func (e *EmbeddedEngine) Outcome(req OutcomeRequest) (bool, error) {
 		cat = 1
 	}
 	var errOut *C.char
-	rc := C.basal_outcome(e.ptr, C.uint64_t(req.TraceID), C.float(req.Reward), term, cat, &errOut)
+	rc := C.basal_outcome_with_sig(
+		e.ptr,
+		C.uint64_t(req.TraceID),
+		C.float(req.Reward),
+		term,
+		cat,
+		C.uint32_t(req.ErrorSig),
+		&errOut,
+	)
 	if errOut != nil {
 		msg := C.GoString(errOut)
 		C.basal_free_str(errOut)
-		return false, fmt.Errorf("basal_outcome: %s", msg)
+		return false, fmt.Errorf("basal_outcome_with_sig: %s", msg)
 	}
 	if rc < 0 {
-		return false, errors.New("basal_outcome failed")
+		return false, errors.New("basal_outcome_with_sig failed")
 	}
 	return rc == 1, nil
 }
@@ -164,4 +172,29 @@ func (e *EmbeddedEngine) AuditOPE() (OpeReport, error) {
 		return OpeReport{}, err
 	}
 	return rep, nil
+}
+
+// Stats returns runtime diagnostics for the embedded engine.
+func (e *EmbeddedEngine) Stats() (Stats, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ptr == nil {
+		return Stats{}, errors.New("basal engine is closed")
+	}
+	var errOut *C.char
+	cResp := C.basal_stats_json(e.ptr, &errOut)
+	if errOut != nil {
+		msg := C.GoString(errOut)
+		C.basal_free_str(errOut)
+		return Stats{}, fmt.Errorf("basal_stats_json: %s", msg)
+	}
+	if cResp == nil {
+		return Stats{}, errors.New("basal_stats_json returned null")
+	}
+	defer C.basal_free_str(cResp)
+	var st Stats
+	if err := json.Unmarshal([]byte(C.GoString(cResp)), &st); err != nil {
+		return Stats{}, err
+	}
+	return st, nil
 }

@@ -30,6 +30,7 @@ func TestEmbeddedCGOEngine(t *testing.T) {
 		TraceID:      dec.TraceID,
 		Reward:       -1.0,
 		Catastrophic: true,
+		ErrorSig:     4012,
 	})
 	if err != nil || !applied {
 		t.Fatalf("Outcome: applied=%v err=%v", applied, err)
@@ -52,11 +53,29 @@ func TestEmbeddedCGOEngine(t *testing.T) {
 	if err != nil || ver < 2 {
 		t.Fatalf("BumpVersion: ver=%d err=%v", ver, err)
 	}
+	st, err := eng.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if st.TotalOutcomes != 1 || st.EntityFootprintBytes > 3584 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
 	rep, err := eng.AuditOPE()
 	if err != nil {
 		t.Fatalf("AuditOPE: %v", err)
 	}
 	if rep.Status == "valid" {
 		t.Fatalf("expected non-valid OPE with 1 sample")
+	}
+
+	// Verify preset + unknown field rejection via C-ABI.
+	routerEng, err := basal.OpenEmbedded("", `{"preset":"router","max_pending_traces":128}`)
+	if err != nil {
+		t.Fatalf("OpenEmbedded router preset: %v", err)
+	}
+	routerEng.Close()
+	if badEng, err := basal.OpenEmbedded("", `{"unknown_flag":true}`); err == nil {
+		badEng.Close()
+		t.Fatalf("expected unknown config field to fail")
 	}
 }

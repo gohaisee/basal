@@ -1,10 +1,17 @@
 //! Agent `pre-tool` and `post-tool` hook runner supporting Claude Code and Antigravity JSON schemas.
 //!
 //! Guarantees:
+//! - Immediate zero-lock bypass `{}` for read-only tools and read-only shell commands (`ls`, `find`,
+//!   `grep`, `rg`, `git status`, `git diff`, etc.).
 //! - Strict fail-open `{}` within `lock_timeout_ms` (default 150 ms) under lock contention.
 //! - Zero prompt token tax on normal `Pass` turns (`{}`).
 //! - Exactly 1-time deny per `(session_id, step_fingerprint)` so parallel sessions are isolated
 //!   and an agent can never enter an infinite denial deadlock.
+//! - TDD-compatible auto-rehabilitation: mutating file tools (`Edit`/`Write`/etc.) AND any real
+//!   repository file change detected via fast `workspace_fingerprint` (< 2 ms) automatically bump
+//!   `context_version` and clear stale vetoes/failures.
+//! - Shell command canonicalization strips purely cosmetic flags (`-v`, `--verbose`, `--color=*`,
+//!   `--nocapture`, `-count=1`) so blind retries without code edits are caught reliably.
 //! - Parallel tool batch safety: tracks up to 32 in-flight tool calls by `call_id`
 //!   (`tool_use_id` / `toolCallId` / `call_id` / `id`), falling back to FIFO `action_id` matching
 //!   and finally the most recent in-flight entry.
@@ -17,10 +24,13 @@ use basal_core::{
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
 const SESSION_HISTORY_CAP: usize = 12;
 const INFLIGHT_CAP: usize = 32;
+const FINGERPRINT_MAX_DEPTH: usize = 4;
+const FINGERPRINT_MAX_FILES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookFormat {
@@ -55,6 +65,7 @@ struct SessionState {
     denied_fingerprints: Vec<u64>,
     inflight: Vec<InflightTrace>,
     last_context_summary: String,
+    workspace_fingerprint: u64,
 }
 
 impl SessionState {
@@ -129,6 +140,12 @@ impl SessionState {
             });
         }
 
+        let workspace_fingerprint = val
+            .get("workspace_fingerprint")
+            .and_then(JsonValue::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+
         Self {
             recent_actions: read_strs("recent_actions"),
             recent_failures: read_strs("recent_failures"),
@@ -139,6 +156,7 @@ impl SessionState {
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            workspace_fingerprint,
         }
     }
 
@@ -175,6 +193,10 @@ impl SessionState {
             (
                 "last_context_summary".into(),
                 JsonValue::String(self.last_context_summary.clone()),
+            ),
+            (
+                "workspace_fingerprint".into(),
+                JsonValue::String(self.workspace_fingerprint.to_string()),
             ),
         ]);
         let tmp = path.with_extension("json.tmp");
@@ -238,13 +260,19 @@ fn run_pre_tool_value(
     lock_timeout_ms: u64,
     payload: &JsonValue,
 ) -> String {
+    let (tool_name, command_or_target) = extract_tool_action(payload);
+    // Bypass read-only tools and read-only shell commands immediately WITHOUT touching `basal.lock`.
+    if is_read_only_invocation(&tool_name, &command_or_target) {
+        return "{}".to_string();
+    }
+
     let detected = resolve_format(format, payload);
     let session_id = extract_session_id(payload);
     let call_id = extract_call_id(payload);
     let cwd = extract_cwd(payload);
-    let entity_id = resolve_repo_entity(&cwd);
-    let (tool_name, command_or_target) = extract_tool_action(payload);
-    let action_id = normalize_action_key(&tool_name, &command_or_target);
+    let (repo_root, entity_id) = resolve_repo_root_and_entity(&cwd);
+    let canonical_target = canonicalize_target(&tool_name, &command_or_target);
+    let action_id = normalize_action_key(&tool_name, &canonical_target);
 
     let cfg = EngineConfig {
         epsilon_explore: 0.0,
@@ -258,9 +286,22 @@ fn run_pre_tool_value(
     let sess_path = session_file_path(state_dir, &session_id);
     let mut sess = SessionState::load(&sess_path);
 
-    // Keep context strictly scoped to (repo, tool, command/target) so concurrent parallel
-    // sibling tools in a batch never shift the ternary veto fingerprint of a failing tool.
-    let context_text = format!("repo:{entity_id} tool:{tool_name} target:{command_or_target}");
+    // Auto-rehabilitate if any file in the repository changed since the last observation
+    // (covers TDD loops: failing test -> edit/script/generator -> re-run test).
+    let cur_fp = compute_workspace_fingerprint(&repo_root);
+    if cur_fp != 0 {
+        if sess.workspace_fingerprint != 0 && sess.workspace_fingerprint != cur_fp {
+            let _ = engine.bump_context_version(&entity_id);
+            sess.recent_failures.clear();
+            sess.denied_fingerprints.clear();
+        }
+        sess.workspace_fingerprint = cur_fp;
+    }
+
+    // Keep context strictly scoped to (repo, tool, canonical target) so concurrent parallel
+    // sibling tools never shift the ternary veto fingerprint, while cosmetic flags (`-v`,
+    // `--verbose`, `--color=*`, `--nocapture`, `-count=1`) map to the exact same fingerprint.
+    let context_text = format!("repo:{entity_id} tool:{tool_name} target:{canonical_target}");
     let repeat_fail_count = sess
         .recent_failures
         .iter()
@@ -324,7 +365,8 @@ fn run_pre_tool_value(
 }
 
 /// Runs `basal hook post-tool`. Records Outcome (+1.0 / -1.0) on the exact matched in-flight
-/// trace and bumps `context_version` after successful codegen or migration steps. Always returns `{}`.
+/// trace and bumps `context_version` after successful code edits, codegen, or migration steps.
+/// Always returns `{}`.
 pub fn run_post_tool(state_dir: &Path, _format: HookFormat, lock_timeout_ms: u64) -> String {
     let payload = match read_capped_stdin() {
         Some(v) => v,
@@ -338,12 +380,18 @@ fn run_post_tool_value(
     lock_timeout_ms: u64,
     payload: &JsonValue,
 ) -> String {
+    let (tool_name, command_or_target) = extract_tool_action(payload);
+    // Bypass read-only tools and read-only shell commands immediately WITHOUT touching `basal.lock`.
+    if is_read_only_invocation(&tool_name, &command_or_target) {
+        return "{}".to_string();
+    }
+
     let session_id = extract_session_id(payload);
     let call_id = extract_call_id(payload);
     let cwd = extract_cwd(payload);
-    let entity_id = resolve_repo_entity(&cwd);
-    let (tool_name, command_or_target) = extract_tool_action(payload);
-    let action_id = normalize_action_key(&tool_name, &command_or_target);
+    let (repo_root, entity_id) = resolve_repo_root_and_entity(&cwd);
+    let canonical_target = canonicalize_target(&tool_name, &command_or_target);
+    let action_id = normalize_action_key(&tool_name, &canonical_target);
 
     let cfg = EngineConfig {
         epsilon_explore: 0.0,
@@ -387,16 +435,31 @@ fn run_post_tool_value(
         });
     }
 
+    let cur_fp = compute_workspace_fingerprint(&repo_root);
+    let workspace_changed =
+        cur_fp != 0 && sess.workspace_fingerprint != 0 && cur_fp != sess.workspace_fingerprint;
+
     if is_failure {
         sess.recent_failures.push(effective_action);
         if sess.recent_failures.len() > SESSION_HISTORY_CAP {
             let drop_n = sess.recent_failures.len() - SESSION_HISTORY_CAP;
             sess.recent_failures.drain(0..drop_n);
         }
-    } else if is_rehabilitation_command(&command_or_target) {
+        if cur_fp != 0 {
+            sess.workspace_fingerprint = cur_fp;
+        }
+    } else if is_mutating_file_tool(&tool_name)
+        || is_rehabilitation_command(&command_or_target)
+        || workspace_changed
+    {
         let _ = engine.bump_context_version(&entity_id);
         sess.recent_failures.clear();
         sess.denied_fingerprints.clear();
+        if cur_fp != 0 {
+            sess.workspace_fingerprint = cur_fp;
+        }
+    } else if cur_fp != 0 && sess.workspace_fingerprint == 0 {
+        sess.workspace_fingerprint = cur_fp;
     }
 
     sess.save(&sess_path);
@@ -461,8 +524,7 @@ fn extract_cwd(payload: &JsonValue) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Resolves the nearest `.git` directory/file upward so each repository gets its own entity id.
-pub fn resolve_repo_entity(start: &Path) -> String {
+fn resolve_repo_root_and_entity(start: &Path) -> (PathBuf, String) {
     let mut cur = start.to_path_buf();
     loop {
         if cur.join(".git").exists() {
@@ -472,7 +534,8 @@ pub fn resolve_repo_entity(start: &Path) -> String {
                 .unwrap_or("repo");
             let canonical = cur.to_string_lossy();
             let short = fnv1a_64(canonical.as_bytes()) & 0xffff_ffff;
-            return format!("repo:{name}:{short:08x}");
+            let eid = format!("repo:{name}:{short:08x}");
+            return (cur, eid);
         }
         if !cur.pop() {
             break;
@@ -480,7 +543,7 @@ pub fn resolve_repo_entity(start: &Path) -> String {
     }
     let fallback = start.to_string_lossy();
     let short = fnv1a_64(fallback.as_bytes()) & 0xffff_ffff;
-    format!("dir:{short:08x}")
+    (start.to_path_buf(), format!("dir:{short:08x}"))
 }
 
 fn extract_tool_action(payload: &JsonValue) -> (String, String) {
@@ -513,8 +576,231 @@ fn extract_tool_action(payload: &JsonValue) -> (String, String) {
     (tool, target)
 }
 
-fn normalize_action_key(tool_name: &str, target: &str) -> String {
+fn is_shell_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "bash" | "sh" | "zsh" | "shell" | "run_command" | "terminal" | "execute_command"
+    )
+}
+
+fn is_mutating_file_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "edit"
+            | "write"
+            | "multiedit"
+            | "replace"
+            | "notebookedit"
+            | "edit_file"
+            | "write_file"
+            | "apply_patch"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    )
+}
+
+fn is_read_only_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "read"
+            | "view"
+            | "glob"
+            | "grep"
+            | "ls"
+            | "read_file"
+            | "grep_search"
+            | "find_by_name"
+            | "list_dir"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+    )
+}
+
+/// Returns true if the tool invocation is purely read-only and must never be vetoed or recorded
+/// as catastrophic (bypasses `basal.lock` completely).
+fn is_read_only_invocation(tool_name: &str, command_or_target: &str) -> bool {
+    if is_read_only_tool(tool_name) {
+        return true;
+    }
+    if is_shell_tool(tool_name) {
+        return is_read_only_shell_command(command_or_target);
+    }
+    false
+}
+
+fn is_read_only_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject any output redirection, subshell mutation, or chaining with mutating operators.
+    if trimmed.contains('>') || trimmed.contains('`') || trimmed.contains("$(") {
+        return false;
+    }
+    // Split chained pipelines/lists conservatively (`|`, `&&`, `||`, `;`).
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = 0_usize;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'|' | b';' if !in_single && !in_double => {
+                segments.push(&trimmed[start..i]);
+                if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            b'&' if !in_single && !in_double && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                segments.push(&trimmed[start..i]);
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    segments.push(&trimmed[start..]);
+
+    let mut saw_any = false;
+    for seg in segments {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let tokens: Vec<&str> = s.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        // Skip leading env assignments (`FOO=bar cmd ...`).
+        let mut idx = 0_usize;
+        while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return false;
+        }
+        let bin = tokens[idx]
+            .rsplit('/')
+            .next()
+            .unwrap_or(tokens[idx])
+            .to_ascii_lowercase();
+
+        // Reject mutating flags on `find` (`-delete`, `-exec`, `-execdir`, `-ok`).
+        if bin == "find"
+            && tokens[idx + 1..].iter().any(|t| {
+                matches!(
+                    *t,
+                    "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf"
+                )
+            })
+        {
+            return false;
+        }
+
+        if bin == "git" {
+            // Find git subcommand skipping global `-C dir`, `--no-pager`, etc.
+            let mut g_idx = idx + 1;
+            while g_idx < tokens.len() {
+                let t = tokens[g_idx];
+                if t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" {
+                    g_idx += 2;
+                } else if t.starts_with('-') {
+                    g_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(&sub) = tokens.get(g_idx) else {
+                return false;
+            };
+            let allowed_git = matches!(
+                sub,
+                "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "branch"
+                    | "ls-files"
+                    | "rev-parse"
+                    | "describe"
+            );
+            // Reject mutating `git branch -d/-D/-m/-M`.
+            if sub == "branch"
+                && tokens[g_idx + 1..]
+                    .iter()
+                    .any(|t| matches!(*t, "-d" | "-D" | "-m" | "-M" | "--delete" | "--move"))
+            {
+                return false;
+            }
+            if !allowed_git {
+                return false;
+            }
+            continue;
+        }
+
+        let allowed_bin = matches!(
+            bin.as_str(),
+            "ls" | "find"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "rg"
+                | "cat"
+                | "head"
+                | "tail"
+                | "wc"
+                | "pwd"
+                | "which"
+                | "echo"
+                | "stat"
+                | "sort"
+                | "uniq"
+                | "cut"
+                | "tr"
+                | "file"
+                | "du"
+                | "df"
+                | "env"
+                | "printenv"
+                | "whoami"
+                | "uname"
+                | "date"
+        );
+        if !allowed_bin {
+            return false;
+        }
+    }
+    saw_any
+}
+
+/// Strips purely cosmetic output/verbosity flags from shell commands so blind retries like
+/// `go test -v ./...` map to the exact same canonical action key as `go test ./...`.
+fn canonicalize_target(tool_name: &str, target: &str) -> String {
     let trimmed = target.trim();
+    if !is_shell_tool(tool_name) || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let filtered: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|tok| !is_cosmetic_shell_flag(tok))
+        .collect();
+    filtered.join(" ")
+}
+
+fn is_cosmetic_shell_flag(tok: &str) -> bool {
+    matches!(tok, "-v" | "--verbose" | "--nocapture" | "-count=1" | "--color")
+        || tok.starts_with("--color=")
+}
+
+fn normalize_action_key(tool_name: &str, canonical_target: &str) -> String {
+    let trimmed = canonical_target.trim();
     if trimmed.is_empty() {
         return tool_name.to_lowercase();
     }
@@ -525,6 +811,91 @@ fn normalize_action_key(tool_name: &str, target: &str) -> String {
         safe.push(ch);
     }
     format!("{}:{}", tool_name.to_lowercase(), safe)
+}
+
+/// Fast (< 2 ms) bounded deterministic workspace fingerprint covering up to 512 files within
+/// depth 4 (skipping `.git`, `target`, `node_modules`, `.basal*`) plus `.git/index` and `.git/HEAD`.
+fn compute_workspace_fingerprint(repo_root: &Path) -> u64 {
+    if !repo_root.exists() {
+        return 0;
+    }
+    let mut file_count = 0_u64;
+    let mut total_size = 0_u64;
+    let mut max_mtime_ns = 0_u64;
+    let mut content_xor = 0_u64;
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(repo_root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if file_count as usize >= FINGERPRINT_MAX_FILES {
+                break;
+            }
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if name == ".git"
+                || name == "target"
+                || name == "node_modules"
+                || name == "dist"
+                || name == "build"
+                || name.starts_with(".basal")
+            {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth + 1 < FINGERPRINT_MAX_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                file_count += 1;
+                let sz = meta.len();
+                total_size = total_size.wrapping_add(sz);
+                let mt_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as u64);
+                if mt_ns > max_mtime_ns {
+                    max_mtime_ns = mt_ns;
+                }
+                let h = fnv1a_64(name.as_bytes())
+                    ^ sz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ mt_ns.rotate_left(17);
+                content_xor ^= h;
+            }
+        }
+    }
+
+    // Mix `.git/index` and `.git/HEAD` mtimes to catch git staging/branch switches cleanly.
+    let mut git_mix = 0_u64;
+    for rel in [".git/index", ".git/HEAD"] {
+        if let Ok(meta) = fs::metadata(repo_root.join(rel)) {
+            let mt_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as u64);
+            git_mix = git_mix
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                ^ mt_ns
+                ^ meta.len();
+        }
+    }
+
+    let mut raw = [0_u8; 40];
+    raw[0..8].copy_from_slice(&file_count.to_le_bytes());
+    raw[8..16].copy_from_slice(&total_size.to_le_bytes());
+    raw[16..24].copy_from_slice(&max_mtime_ns.to_le_bytes());
+    raw[24..32].copy_from_slice(&content_xor.to_le_bytes());
+    raw[32..40].copy_from_slice(&git_mix.to_le_bytes());
+    fnv1a_64(&raw).max(1)
 }
 
 fn detect_tool_failure(payload: &JsonValue) -> bool {
@@ -632,12 +1003,13 @@ mod tests {
         let cwd = repo.to_str().expect("cwd");
 
         // Parallel batch: pre(A, c1) -> pre(B, c2) -> post(A, c1, fail) -> post(B, c2, ok).
+        // Both commands are non-read-only build/test commands so both go through Engine.
         let pre_a = parse_json(&format!(
             r#"{{"session_id":"batch-1","tool_use_id":"c1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
         ))
         .expect("pre_a");
         let pre_b = parse_json(&format!(
-            r#"{{"session_id":"batch-1","tool_use_id":"c2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}}}}"#
+            r#"{{"session_id":"batch-1","tool_use_id":"c2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"cargo check"}}}}"#
         ))
         .expect("pre_b");
         let post_a_fail = parse_json(&format!(
@@ -645,7 +1017,7 @@ mod tests {
         ))
         .expect("post_a");
         let post_b_ok = parse_json(&format!(
-            r#"{{"session_id":"batch-1","tool_use_id":"c2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}},"exit_code":0}}"#
+            r#"{{"session_id":"batch-1","tool_use_id":"c2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"cargo check"}},"exit_code":0}}"#
         ))
         .expect("post_b");
 
@@ -656,7 +1028,7 @@ mod tests {
 
         // Retrying B must PASS (innocent tool was NOT vetoed!).
         let pre_b_retry = parse_json(&format!(
-            r#"{{"session_id":"batch-1","tool_use_id":"c3","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}}}}"#
+            r#"{{"session_id":"batch-1","tool_use_id":"c3","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"cargo check"}}}}"#
         ))
         .expect("pre_b_retry");
         assert_eq!(
@@ -665,7 +1037,7 @@ mod tests {
             "innocent parallel tool B must pass"
         );
 
-        // Retrying A in a fresh session (or same session) MUST be denied by 1-shot veto!
+        // Retrying A MUST be denied by 1-shot veto!
         let pre_a_retry = parse_json(&format!(
             r#"{{"session_id":"batch-1","tool_use_id":"c4","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
         ))
@@ -674,6 +1046,96 @@ mod tests {
         assert!(
             deny_a.contains("deny"),
             "failing tool A must be vetoed, got: {deny_a}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hook_readonly_bypass_tdd_rehab_and_cosmetic_flag_canonicalization() {
+        let root = std::env::temp_dir().join(format!("basal-hook-v110-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("tdd-repo");
+        fs::create_dir_all(repo.join(".git")).expect("git dir");
+        fs::write(repo.join("main.go"), "package main\n").expect("write main.go");
+        let state = root.join("state");
+        let cwd = repo.to_str().expect("cwd");
+
+        // 1. Read-only `find` / `grep` returning exit 1 must NEVER create a veto or lock state.
+        let pre_grep = parse_json(&format!(
+            r#"{{"session_id":"s1","tool_use_id":"g1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"grep -rn needle ."}}}}"#
+        ))
+        .expect("pre_grep");
+        let post_grep_fail = parse_json(&format!(
+            r#"{{"session_id":"s1","tool_use_id":"g1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"grep -rn needle ."}},"exit_code":1}}"#
+        ))
+        .expect("post_grep");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_grep), "{}");
+        assert_eq!(run_post_tool_value(&state, 200, &post_grep_fail), "{}");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_grep), "{}");
+        assert!(
+            !state.join("basal.lock").exists(),
+            "read-only commands must bypass basal.lock completely"
+        );
+
+        // 2. Failing `go test ./...` WITHOUT file changes -> retrying with cosmetic `-v` MUST be denied!
+        let pre_test = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"t1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+        ))
+        .expect("pre_test");
+        let post_test_fail = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"t1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}},"exit_code":1}}"#
+        ))
+        .expect("post_test_fail");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_test), "{}");
+        assert_eq!(run_post_tool_value(&state, 200, &post_test_fail), "{}");
+
+        let pre_test_verbose = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"t2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test -v -count=1 ./..."}}}}"#
+        ))
+        .expect("pre_test_v");
+        let deny_v = run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_test_verbose);
+        assert!(
+            deny_v.contains("deny"),
+            "cosmetic flags `-v -count=1` must not bypass veto without edits, got: {deny_v}"
+        );
+
+        // 3. TDD flow: external file edit changes workspace fingerprint -> next `./verify.sh` or
+        // `go test ./...` MUST PASS with 0 false veto!
+        fs::write(
+            repo.join("main.go"),
+            "package main\nfunc main() { println(\"fixed\") }\n",
+        )
+        .expect("edit main.go");
+        let pre_test_after_edit = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"t3","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+        ))
+        .expect("pre_test_after_edit");
+        assert_eq!(
+            run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_test_after_edit),
+            "{}",
+            "workspace file edit must auto-rehabilitate veto for TDD green run"
+        );
+
+        // 4. TDD flow via Edit post-tool even without mtime jump -> MUST also auto-rehabilitate!
+        let post_fail2 = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"t3","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}},"exit_code":1}}"#
+        ))
+        .expect("post_fail2");
+        assert_eq!(run_post_tool_value(&state, 200, &post_fail2), "{}");
+        let post_edit = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"e1","cwd":"{cwd}","tool_name":"Edit","tool_input":{{"file_path":"main.go"}},"exit_code":0}}"#
+        ))
+        .expect("post_edit");
+        assert_eq!(run_post_tool_value(&state, 200, &post_edit), "{}");
+        let pre_test_after_edit_tool = parse_json(&format!(
+            r#"{{"session_id":"s2","tool_use_id":"t4","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+        ))
+        .expect("pre_test_after_edit_tool");
+        assert_eq!(
+            run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_test_after_edit_tool),
+            "{}",
+            "successful Edit post-tool must auto-rehabilitate veto"
         );
 
         let _ = fs::remove_dir_all(&root);

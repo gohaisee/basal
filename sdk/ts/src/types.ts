@@ -2,10 +2,12 @@ export type DecisionMode = "pass" | "steer" | "veto";
 export type SteerReason = "none" | "precedent_veto" | "statistical_advantage";
 export type OpeStatus = "valid" | "insufficient_samples" | "insufficient_overlap";
 
+export type ConfigPreset = "balanced" | "router" | "guard";
+
 export interface ContextInput {
   text?: string;
   state_vec?: number[];
-  scalars?: Record<string, number>;
+  scalars?: Record<string, number> | Array<[string, number]>;
 }
 
 export interface ActionCandidate {
@@ -74,6 +76,7 @@ export interface EngineStats {
   hot_entities: number;
   loaded_shards: number;
   pending_traces: number;
+  evicted_pending_traces: number;
   ope_samples: number;
   global_updates: number;
   total_decisions: number;
@@ -82,17 +85,43 @@ export interface EngineStats {
 }
 
 export interface EngineConfigOverrides {
+  preset?: ConfigPreset;
   d_model?: 32 | 64 | 128;
   rank_r?: 2 | 4 | 8;
   beta?: number;
   beta_drift?: number;
-  epsilon_explore?: number;
-  z_alpha?: number;
-  min_advantage_margin?: number;
+  lambda_prior_entity?: number;
+  lambda_prior_global?: number;
+  lambda_min?: number;
+  tau_het_sq?: number;
+  eta_entity?: number;
+  eta_global?: number;
+  shrink_mu?: number;
+  max_delta_norm?: number;
+  max_global_norm?: number;
+  reward_min?: number;
+  reward_max?: number;
+  delta_max?: number;
   gamma?: number;
   td_lambda?: number;
+  z_alpha?: number;
+  alpha_lcb?: number;
+  alpha_ucb?: number;
+  min_advantage_margin?: number;
+  epsilon_explore?: number;
   catastrophic_threshold?: number;
+  veto_similarity_threshold?: number;
   veto_ttl_secs?: number;
+  pending_trace_ttl_secs?: number;
+  max_hot_entities?: number;
+  max_pending_traces?: number;
+  global_timescale?: number;
+  max_ope_samples?: number;
+  min_ope_samples?: number;
+  min_ope_ess?: number;
+  lock_timeout_ms?: number;
+  wal_checkpoint_interval?: number;
+  wal_sync_every?: number;
   disable_hierarchy?: boolean;
   disable_cross_features?: boolean;
 }

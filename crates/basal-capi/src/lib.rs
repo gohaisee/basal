@@ -1,6 +1,8 @@
 //! Panic-safe C ABI for `basal-core` (`cdylib` + `staticlib`).
 
-use basal_core::protocol::{config_from_json, decide_from_json, decision_to_json, ope_to_json};
+use basal_core::protocol::{
+    config_from_json, decide_from_json, decision_to_json, ope_to_json, stats_to_json,
+};
 use basal_core::{Engine, OutcomeInput};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -151,7 +153,7 @@ pub unsafe extern "C" fn basal_decide_json(
     }
 }
 
-/// Records an observed outcome for `trace_id`.
+/// Records an observed outcome for `trace_id` (with `error_sig = 0`; backward-compatible ABI).
 ///
 /// # Safety
 /// `engine` must be a valid handle from `basal_open`.
@@ -162,6 +164,34 @@ pub unsafe extern "C" fn basal_outcome(
     reward: f32,
     terminal: i32,
     catastrophic: i32,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: delegates directly with valid caller-owned pointers.
+    unsafe {
+        basal_outcome_with_sig(
+            engine,
+            trace_id,
+            reward,
+            terminal,
+            catastrophic,
+            0,
+            err_out,
+        )
+    }
+}
+
+/// Records an observed outcome for `trace_id` including an explicit `error_sig` tag.
+///
+/// # Safety
+/// `engine` must be a valid handle from `basal_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn basal_outcome_with_sig(
+    engine: *mut BasalEngine,
+    trace_id: u64,
+    reward: f32,
+    terminal: i32,
+    catastrophic: i32,
+    error_sig: u32,
     err_out: *mut *mut c_char,
 ) -> i32 {
     clear_err(err_out);
@@ -182,7 +212,7 @@ pub unsafe extern "C" fn basal_outcome(
                 reward,
                 terminal: terminal != 0,
                 catastrophic: catastrophic != 0,
-                error_sig: 0,
+                error_sig,
                 now_unix_s: None,
             })
             .map_err(|e| e.to_string())?;
@@ -196,7 +226,7 @@ pub unsafe extern "C" fn basal_outcome(
             -1
         }
         Err(_) => {
-            write_err(err_out, "internal panic in basal_outcome");
+            write_err(err_out, "internal panic in basal_outcome_with_sig");
             -1
         }
     }
@@ -261,10 +291,11 @@ pub unsafe extern "C" fn basal_audit_ope_json(
     let res = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: non-null handle owned by caller until `basal_close`.
         let handle = unsafe { &*engine };
-        let guard = handle
+        let mut guard = handle
             .inner
             .lock()
             .map_err(|_| "engine mutex poisoned".to_string())?;
+        let _ = guard.sync_from_disk();
         let rep = guard.audit_ope();
         Ok::<String, String>(ope_to_json(&rep))
     }));
@@ -277,6 +308,45 @@ pub unsafe extern "C" fn basal_audit_ope_json(
         }
         Err(_) => {
             write_err(err_out, "internal panic in basal_audit_ope_json");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Returns a newly allocated JSON string with runtime engine diagnostics (`EngineStats`).
+///
+/// # Safety
+/// `engine` must be a valid handle from `basal_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn basal_stats_json(
+    engine: *mut BasalEngine,
+    err_out: *mut *mut c_char,
+) -> *mut c_char {
+    clear_err(err_out);
+    if engine.is_null() {
+        write_err(err_out, "engine handle is null");
+        return ptr::null_mut();
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: non-null handle owned by caller until `basal_close`.
+        let handle = unsafe { &*engine };
+        let mut guard = handle
+            .inner
+            .lock()
+            .map_err(|_| "engine mutex poisoned".to_string())?;
+        let _ = guard.sync_from_disk();
+        let st = guard.stats();
+        Ok::<String, String>(stats_to_json(&st))
+    }));
+
+    match res {
+        Ok(Ok(json)) => to_c_string_ptr(&json, err_out),
+        Ok(Err(msg)) => {
+            write_err(err_out, &msg);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            write_err(err_out, "internal panic in basal_stats_json");
             ptr::null_mut()
         }
     }

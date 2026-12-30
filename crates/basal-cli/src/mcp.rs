@@ -58,7 +58,7 @@ pub fn run_mcp_stdio(mut engine: Engine) -> basal_core::Result<()> {
                         "serverInfo".into(),
                         JsonValue::Object(vec![
                             ("name".into(), JsonValue::String("basal".into())),
-                            ("version".into(), JsonValue::String("1.0.1".into())),
+                            ("version".into(), JsonValue::String("1.1.0".into())),
                         ]),
                     ),
                 ]),
@@ -102,8 +102,14 @@ fn handle_tool_call(engine: &mut Engine, req_id: JsonValue, params: &JsonValue) 
                 Err("missing required string field 'entity_id'".into())
             }
         }
-        "basal_ope" => Ok(ope_to_json(&engine.audit_ope())),
-        "basal_stats" => Ok(stats_to_json(&engine.stats())),
+        "basal_ope" => {
+            let _ = engine.sync_from_disk();
+            Ok(ope_to_json(&engine.audit_ope()))
+        }
+        "basal_stats" => {
+            let _ = engine.sync_from_disk();
+            Ok(stats_to_json(&engine.stats()))
+        }
         _ => Err(format!("unknown tool: {name}")),
     };
 
@@ -200,11 +206,18 @@ fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> String {
 }
 
 /// Reads either a Content-Length framed MCP message or a newline-delimited JSON line.
+/// Safely skips any leading or intermediate empty / whitespace-only lines (`\n`, `\r\n`).
 fn read_mcp_message<R: BufRead>(reader: &mut R) -> basal_core::Result<Option<(String, bool)>> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if !line.trim().is_empty() {
+            break;
+        }
     }
     let trimmed = line.trim_start();
     if trimmed.starts_with('{') {
@@ -250,4 +263,43 @@ fn write_mcp_message<W: Write>(writer: &mut W, payload: &str, framed: bool) -> b
     }
     writer.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn mcp_skips_leading_and_intermediate_blank_lines() {
+        let input = "\n\r\n   \n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\r\n\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\r\n\n";
+        let mut cursor = Cursor::new(input.as_bytes());
+        let first = read_mcp_message(&mut cursor)
+            .expect("read first")
+            .expect("some first");
+        assert!(!first.1);
+        assert!(first.0.contains("\"id\":1"));
+
+        let second = read_mcp_message(&mut cursor)
+            .expect("read second")
+            .expect("some second");
+        assert!(!second.1);
+        assert!(second.0.contains("\"id\":2"));
+
+        assert!(read_mcp_message(&mut cursor).expect("eof").is_none());
+    }
+
+    #[test]
+    fn mcp_handles_blank_lines_before_content_length_frame() {
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let framed = format!("\n\r\nContent-Length: {}\r\n\r\n{body}\r\n\n", body.len());
+        let mut cursor = Cursor::new(framed.as_bytes());
+        let msg = read_mcp_message(&mut cursor)
+            .expect("read framed")
+            .expect("some framed");
+        assert!(msg.1);
+        assert_eq!(msg.0, body);
+        assert!(read_mcp_message(&mut cursor).expect("eof").is_none());
+    }
 }

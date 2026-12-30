@@ -3,6 +3,7 @@ export { BasalWasmEngine } from "./wasm.ts";
 export type {
   ActionCandidate,
   CandidateEval,
+  ConfigPreset,
   ContextInput,
   DecideRequest,
   Decision,

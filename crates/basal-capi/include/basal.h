@@ -23,7 +23,7 @@ void basal_close(BasalEngine* engine);
  */
 char* basal_decide_json(BasalEngine* engine, const char* req_json, char** err_out);
 
-/* Records an outcome for trace_id.
+/* Records an outcome for trace_id (with error_sig = 0; backward-compatible ABI).
  * Returns 1 if applied, 0 if trace_id was unknown/expired, -1 on error (with *err_out set).
  */
 int32_t basal_outcome(
@@ -32,6 +32,19 @@ int32_t basal_outcome(
     float reward,
     int32_t terminal,
     int32_t catastrophic,
+    char** err_out
+);
+
+/* Records an outcome for trace_id with an explicit error_sig tag.
+ * Returns 1 if applied, 0 if trace_id was unknown/expired, -1 on error (with *err_out set).
+ */
+int32_t basal_outcome_with_sig(
+    BasalEngine* engine,
+    uint64_t trace_id,
+    float reward,
+    int32_t terminal,
+    int32_t catastrophic,
+    uint32_t error_sig,
     char** err_out
 );
 
@@ -44,6 +57,11 @@ int32_t basal_bump_version(BasalEngine* engine, const char* entity_id, char** er
  * Caller must free with basal_free_str.
  */
 char* basal_audit_ope_json(BasalEngine* engine, char** err_out);
+
+/* Returns a newly allocated JSON string with runtime EngineStats diagnostics.
+ * Caller must free with basal_free_str.
+ */
+char* basal_stats_json(BasalEngine* engine, char** err_out);
 
 /* Frees any string allocated by basal_* functions. Safe to pass NULL. */
 void basal_free_str(char* ptr);
