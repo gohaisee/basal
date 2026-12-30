@@ -1,6 +1,6 @@
 # Mathematical Specification of `basal-core`
 
-This document states the exact equations implemented in `crates/basal-core` (v1.0.1).
+This document states the exact equations implemented in `crates/basal-core` (v1.1.0).
 
 ---
 
@@ -14,10 +14,11 @@ Q(s, a_1) - Q(s, a_2) = w_a^T (a_1 - a_2)   (independent of state s!)
 
 `CrossFeatureEncoder` (`crates/basal-core/src/features.rs`) constructs `phi(s, a) in R^D` (`D in {32, 64, 128}`, default `64`) with strict L2 bound `||phi(s, a)||_2 <= 1.0`:
 
-1. **State Sketch `s in R^32`:**
-   - Dense numeric `state_vec` entries pass through `squash(x) = x / (1 + |x|)`.
-   - Unicode text (strictly `char`-based, supporting Cyrillic, Latin, emoji, CLI flags, paths, and error codes up to 64 KiB) emits words, exact code/flag tokens (1.45x weight), word bigrams (0.85x), and character 3-grams (0.35x), projected by 2-independent SplitMix64 signed hashing into `s in R^32` and a 64-dim sketch quantized at the top-66% magnitudes into a 128-bit ternary key `(pos_mask, neg_mask)`.
-   - Named numeric scalars `(&str, f32)` are hashed with signed weight `squash(v)`.
+1. **Modality-Balanced State Sketch `s in R^32` + Piecewise Hinge Basis:**
+   - Dense numeric `state_vec` entries pass through `squash(x) = x / (1 + |x|)`. For leading coordinates (`i < 8`) and named numeric `scalars`, four zero-at-zero piecewise-smooth hinge/thermometer indicators at squashed thresholds `t in {-0.50, -0.18, +0.18, +0.50}` (raw `{-1.0, -0.22, +0.22, +1.0}`) are decomposed into orthogonal odd (`pos - neg`) and even (`pos + neg`) projections into `num_sketch[8..32]`. This enables exact linear separation of shifted-threshold XOR reversals (e.g. `fatigue > +0.25`) with zero heap allocations while preserving strong antipodal sign reversal (`phi(-s, a) ~ -phi(s, a)`).
+   - Unicode text (strictly `char`-based, supporting Cyrillic, Latin, emoji, CLI flags, paths, `key=value` tags, and error codes up to 64 KiB) keeps `=` inside tokens so `client=ios_18.4` hashes atomically, disables character 3-grams for any token containing digits or `=` (preventing version collisions such as `ios_18.2` vs `ios_18.4`), emits word bigrams (0.85x), and keeps 3-grams strictly for natural words.
+   - Numeric (`num_sketch`) and text (`text_sketch`) sketches are L2-normalized independently before blending so verbose text metadata never drowns out continuous `state_vec` telemetry.
+   - **Discrete Veto Key Isolation:** When discrete text tokens are present, the 128-bit ternary fingerprint `(pos_mask, neg_mask)` is quantized strictly from `text_ctx64` (isolated from continuous `state_vec` / `scalars` drift) so a confirmed crash on `client=ios_18.4` protects all entities regardless of continuous telemetry.
 2. **Cross-Interaction Tensor Sketch `phi(s, a) in R^D`:**
    - `phi[0] = 0.25` (global intercept).
    - `phi[1..8]`: action-specific hashed bias + optional `action_vec` summary, capped to L2 norm `<= 0.35`.
@@ -66,7 +67,7 @@ A^{-1} x      = v - diag(d)^{-1} U^T z
 x^T A^{-1} x  = x^T v - w^T z   in (0, ||x||_2^2 / lambda_min]
 ```
 
-Under the hierarchical normal model `Q_e(x) = (theta_g + delta_e)^T x` with entity deviation prior `delta_e ~ N(0, tau_het^2 I)` (`tau_het_sq` configurable in `EngineConfig`, default `0.12`), the exact posterior variance of the sum is:
+Under the hierarchical normal model `Q_e(x) = (theta_g + delta_e)^T x` with entity deviation prior `delta_e ~ N(0, tau_het^2 I)` (`tau_het_sq` configurable in `EngineConfig`: `0.06` in `balanced` default, `0.03` in `router`, `0.12` in `guard`), the exact posterior variance of the sum is:
 
 ```text
 sigma^2_eff(x) = var_g(x) + (var_e(x) * tau_het^2 * ||x||_2^2) / (var_e(x) + tau_het^2 * ||x||_2^2)
@@ -100,12 +101,15 @@ On each update with feature vector `phi_t`, weight `w_t`, and forgetting factor 
 
 Every residual term is manifestly `>= 0`, preserving matrix trace and strict SPD forever without catastrophic cancellation.
 
-### 2.4 Surprise-Modulated Drift Adaptation and Trust-Region Shrinkage
+### 2.4 Per-Entity Surprise Adaptation and Population Drift CUSUM
 
-Each entity maintains a signed TD-error EMA `m_t = 0.80 * m_{t-1} + 0.20 * delta_t`:
-- Under zero-mean exogenous noise or 1-2 isolated outliers, `|m_t| < 0.60`, so `beta_eff = beta` and Bayesian shrinkage + L2 trust-region projection (`||delta_theta_e||_2 <= R_max_delta`) keep the learned policy stable.
-- Under sustained directional Concept Drift (3+ consecutive same-sign errors, when `beta < 1.0`), `|m_t| > 0.60` smoothly lowers `beta_eff` toward `beta_drift` and accelerates adaptation.
-- For the shared global prior across `N_hot` active entities, forgetting scales as `1 - beta_g = (1 - beta) / max(1, N_hot)` so multi-tenant populations retain a stable global prior across turns while single-entity services adapt rapidly.
+1. **Per-entity drift (`n_ent <= 4` and individual drift):** Each entity maintains a signed TD-error EMA `m_t = 0.80 * m_{t-1} + 0.20 * delta_t`:
+   - Under zero-mean exogenous noise or 1-2 isolated outliers, `|m_t| <= 0.64`, so `beta_eff = beta` and Bayesian shrinkage + L2 trust-region projection (`||delta_theta_e||_2 <= R_max_delta`) keep the learned policy stable.
+   - Under sustained directional Concept Drift (3+ consecutive same-sign errors, when `beta < 1.0`), `|m_t| > 0.64` smoothly lowers `beta_eff` toward `beta_drift` and accelerates adaptation.
+2. **Population-scale timescale & CUSUM (`GlobalPrior`, independent of hot RAM `arena.len()`):**
+   - `GlobalPrior` persists `observed_entities` (monotonic entity count, or explicit `global_timescale`) in `global.bsnp` (`BSNP v3`) so forgetting `1 - beta_g = (1 - beta) / N_obs` is strictly invariant to cache eviction and process restarts.
+   - For multi-tenant fleets (`N_obs > 4`), `GlobalPrior` tracks an unconditional 50-step residual EMA `err_ema` over non-explored outcomes plus a one-sided Page-Hinkley / CUSUM statistic `cusum` accumulated on positive-predicted surprises (`q_cur > 0.10`, `slack = 0.30`, `thresh = 12.0`, confirmed by `err_ema < -0.40`).
+   - When a population-wide regime shift fires, `GlobalPrior` caps over-confident precision, relaxes `theta_global`, increments `drift_epoch`, and enters accelerated forgetting (`drift_steps_remaining`); each entity relaxes its stale personal `delta_theta_e` once when it next observes the new `drift_epoch` (`seen_drift_epoch: u16` fits in existing `EntityState` padding at `0` extra bytes).
 
 ---
 
@@ -131,9 +135,9 @@ tern_sim((p1, n1), (p2, n2)) = (popcnt(p1 & p2) + popcnt(n1 & n2) - popcnt(p1 & 
                                / sqrt(popcnt(p1 | n1) * popcnt(p2 | n2))
 ```
 
-Rehabilitation rules:
-1. **Per-entity veto:** automatically cleared on `bump_context_version(entity_id)`, TTL expiry (`now_unix_s >= expires_unix_s`), or any positive `Outcome` (`reward > 0.0`) on that `(context, action_id)`.
-2. **Shared domain veto:** automatically bypassed for any entity that explicitly ran `bump_context_version` after the veto was armed, expires on TTL, and clears globally only after `>= 2` independent entities record positive outcomes (preventing a single lucky retry from dropping a domain-wide guard).
+Rehabilitation rules (with strict rehabilitation similarity floor `rehab_thresh = max(sim_threshold, 0.82)` so neighboring contexts such as `ios_18.2` never erase an active veto on `ios_18.4`):
+1. **Per-entity veto:** automatically cleared on `bump_context_version(entity_id)`, TTL expiry (`now_unix_s >= expires_unix_s`), or any positive `Outcome` (`reward > 0.0`) on that exact `(context, action_id)`.
+2. **Shared domain veto:** automatically bypassed for any entity that explicitly ran `bump_context_version` after the veto was armed, expires on TTL, and clears globally only after `>= 2` independent entities record positive outcomes on the matching context.
 
 ---
 
@@ -146,8 +150,14 @@ Among non-vetoed candidates, select conservative best `a* = argmax_{k not vetoed
 When `epsilon_explore > 0` and `K_safe >= 2`, exploration uses a **Boltzmann-UCB distribution with strict positivity floor** over safe actions `i in Safe` (`u_i = Q_hat_i + 1.25 * sigma_i`, `tau_exp = 0.30`, `gamma_floor = 0.28`):
 
 ```text
-q_i = (1 - gamma_floor) * exp((u_i - u_max) / tau_exp) / sum_{j in Safe} exp((u_j - u_max) / tau_exp)
-    + gamma_floor / K_safe
+q_ucb(i) = (1 - gamma_floor) * exp((u_i - u_max) / tau_exp) / sum_{j in Safe} exp((u_j - u_max) / tau_exp)
+         + gamma_floor / K_safe
+```
+
+When steering away from a non-vetoed baseline (`mode == Steer && !prop_vetoed`), `basal` reserves a fixed baseline audit share (`rho = 0.25`) inside `epsilon_explore` so `AuditOPE()` never suffers `ESS_0` collapse even at `> 85%` steer rates (vetoed actions strictly keep probability `0`):
+
+```text
+q_i = rho * I[i == a_prop] + (1 - rho) * q_ucb(i)   (sum_{i in Safe} q_i == 1)
 ```
 
 Deterministic `trace_id`-seeded draws execute `a_rec` with probability `1 - epsilon` and sample from `q` with probability `epsilon`, logging the exact analytical behavior propensity:
@@ -155,6 +165,8 @@ Deterministic `trace_id`-seeded draws execute `a_rec` with probability `1 - epsi
 ```text
 pi_b(a_exec | s) = (1 - epsilon) * I[a_exec == a_rec] + epsilon * q_{a_exec} > 0
 ```
+
+Configuration presets (`EngineConfig::balanced()` = default, `::router()`, `::guard()`) expose explicit intervention thresholds (`z_alpha`, `alpha_lcb`, `tau_het_sq`, `min_advantage_margin`) without pessimism starvation.
 
 `AuditOPE()` evaluates target policy `pi_e` (`recommended`) against `Always-Proposed` baseline `pi_0` via Self-Normalized Switch Doubly Robust (SN-Switch-DR) estimation:
 

@@ -18,8 +18,8 @@ Stuffing hundreds of text rules into a system prompt inflates token cost on ever
 
 `basal` embeds directly in your process like SQLite (Rust, C-ABI, Go SDK, TypeScript SDK, WebAssembly, plus a single local `basal` binary for CLI, HTTP, MCP, and agent hooks) with **zero external Rust crate dependencies**:
 
-- **Backend production services** (per-user strategy routing with outcomes delayed up to 72 hours, adaptive model/compute routing, autonomous workflows): holds **100,000 concurrently learning entities in 332 MB RAM on 1 CPU** (`3,232 B` per entity, `3.38 us` p50 `decide()` on 8 candidates).
-- **Coding agents** (Claude Code, Antigravity, local subagent orchestrators): sits cleanly at the `pre-tool` / `post-tool` or MCP boundary with **0 prompt token tax** on normal `PASS` turns, blocks repeating repository traps after a single catastrophic failure (`1-Shot Precedent Veto`), rehabilitates automatically after fixes (`bump_context_version`, TTL, or positive outcome), and learns automatically from exit codes.
+- **Backend production services** (per-user strategy routing with outcomes delayed up to 72 hours, adaptive model/compute routing, autonomous workflows): holds **100,000 concurrently learning entities in 331 MB RAM on 1 CPU** (`3,232 B` per entity, `3.21 us` p50 `decide()` on 8 candidates), ships ready-to-use `balanced` / `router` / `guard` presets, and runs a zero-dependency HTTP/1.1 Keep-Alive worker-pool server.
+- **Coding agents** (Claude Code, Antigravity, local subagent orchestrators): sits cleanly at the `pre-tool` / `post-tool` or MCP boundary with **0 prompt token tax** on normal `PASS` turns, immediate zero-lock bypass for read-only tools/commands, TDD-compatible workspace-diff auto-rehabilitation, cosmetic-flag command canonicalization, and `1-Shot Precedent Veto` against repeating traps.
 
 ---
 
@@ -74,7 +74,8 @@ Strict non-goals:
 ```rust
 use basal_core::{ActionCandidate, ContextInput, Engine, EngineConfig, OutcomeInput};
 
-let mut engine = Engine::open("./basal-state", EngineConfig::default())?;
+// Built-in presets: EngineConfig::balanced() (default), ::router(), or ::guard()
+let mut engine = Engine::open("./basal-state", EngineConfig::balanced())?;
 let ctx = ContextInput { state_vec: Some(&[-1.0, 0.4]), text: Some("tier=pro"), scalars: &[] };
 let cands = [
     ActionCandidate { action_id: "push_hard", action_vec: None },
@@ -103,8 +104,8 @@ _, err = client.Outcome(ctx, basal.OutcomeRequest{TraceID: dec.TraceID, Reward: 
 # Build the single static-friendly binary
 cargo build --release -p basal-cli
 
-# Run local HTTP/1.1 JSON server for any language
-./target/release/basal serve --state-dir ./basal-state --http 127.0.0.1:7979
+# Run local HTTP/1.1 Keep-Alive JSON server for any language (presets: balanced | router | guard)
+./target/release/basal serve --state-dir ./basal-state --http 127.0.0.1:7979 --preset router
 
 # Run JSON-RPC 2.0 MCP server over stdio
 ./target/release/basal mcp --state-dir ./basal-state
@@ -120,16 +121,16 @@ echo '{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"go test ./.
 
 All numbers below were measured directly by `cargo run --release -p basal-bench` (3 fixed seeds `[20261212, 20261219, 20261226]`, Apple Silicon release build). Every compared baseline received identical observations, candidates, and reward signals. Full methodology and ablation tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); full equations are in [docs/MATH.md](docs/MATH.md).
 
-### Summary of Results
+### Summary of Results (v1.1.0)
 
 | Suite | Scenario & Conditions | Key Measured Result |
 |---|---|---|
-| **S1** | 2,000 users, 6 hidden archetypes, 8 actions, delay 5..50 ticks, 30% noise inversion | **Basal Slow-Fast**: **47.48%** steady-state accuracy, **102,809.5** regret (#1 of 7 systems; beats GlobalLinUCB `45.02% / 114,311`, PerUserLinUCB `39.36% / 110,823`, RAG `15.76% / 155,638`, StaticDefault `8.34% / 179,965`, NoHierarchy `11.63%`, LinearConcat `17.76%`) |
-| **S2** | Mid-flight API regime shift at tick 500 (horizon 900, 10% noise) | **Basal (`beta=0.992`)**: recovers to >=90% optimal in **110.3 ticks** (`77.33%` post-shift; `sigma`: `0.502 -> 0.578 -> 0.428`) vs `Basal (beta=1.0)` `363.0` ticks (`10.92%`) and `StaticDefault` `>400+` (`0.00%`) |
+| **S1** | 2,000 users, 6 hidden archetypes, 8 actions, delay 5..50 ticks, 30% noise inversion | **Basal Slow-Fast**: **53.31%** steady-state accuracy, **97,280.8** regret (#1 of 7 systems; beats GlobalLinUCB `45.02% / 114,311`, PerUserLinUCB `39.36% / 110,823`, RAG `15.76% / 155,638`, StaticDefault `8.34% / 179,965`, NoHierarchy `12.58%`, LinearConcat `17.58%`) |
+| **S2** | Mid-flight API regime shift at tick 500 (horizon 900, 10% noise) | **Basal (`beta=0.992`)**: recovers to >=90% optimal in **45.3 ticks** (`93.17%` post-shift; `sigma`: `0.482 -> 0.559 -> 0.426`) vs `GlobalLinUCB` `94.0` ticks (`81.25%`), `Basal (beta=1.0)` `325.3` ticks (`21.25%`), and `StaticDefault` `>400+` (`0.00%`) |
 | **S3** | Multi-step episodic credit assignment (`H=6`, hidden mine at step 1 -> failure at step 6) | **Basal `TD(lambda=0.85, gamma=0.95)`**: detects root cause in **11.0 episodes**, **100.00%** late step-1 avoidance vs `MyopicBandit (gamma=0)` **>120 (never) / 0.00%** |
 | **S4** | Agent tool-trajectory guard (repo traps + unfamiliar safe tasks + post-fix rehabilitation) | **100.00%** wasted steps prevented, **0.00%** false-steer rate on safe tasks (target `< 1.50%`), **100.00%** post-fix rehabilitation recall |
-| **S5** | `AuditOPE()` SN-Switch-DR statistical calibration across 50 Monte Carlo runs | **50/50** valid runs (`epsilon=0.08`, Boltzmann-UCB), **96.0%** empirical 95% CI coverage, `0.0236` MAE, `37.8` ESS; **50/50** honest `insufficient_overlap` when `epsilon=0.0` |
-| **S6** | Latency, 100k-entity memory, cold OS hook (10k disk entities), real `SIGKILL` (`kill -9`) | `EntityState`: **3,232 B**; `decide()` (8 cands): **3.38 us** p50 / **4.25 us** p99; 100,000 entities RSS: **332.5 MB** (`331.0 MB` delta); cold hook: **3.35 ms** p50 / **8.29 ms** p99; `SIGKILL` recovery: **20/20** |
+| **S5** | `AuditOPE()` SN-Switch-DR statistical calibration across 50 Monte Carlo runs | **50/50** valid runs (`epsilon=0.08`, Boltzmann-UCB + baseline audit share), **94.0%** empirical 95% CI coverage, `0.0169` MAE, `67.9` ESS; **50/50** honest `insufficient_overlap` when `epsilon=0.0` |
+| **S6** | Latency, 100k-entity memory, cold OS hook (10k disk entities), real `SIGKILL` (`kill -9`) | `EntityState`: **3,232 B**; `decide()` (8 cands): **3.21 us** p50 / **4.17 us** p99; 100,000 entities RSS: **331.4 MB** (`329.8 MB` delta); cold hook: **1.56 ms** p50 / **6.33 ms** p99; `SIGKILL` recovery: **20/20** |
 
 ---
 
