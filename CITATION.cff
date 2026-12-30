@@ -8,8 +8,8 @@ authors:
 repository-code: "https://github.com/gohaisee/basal"
 url: "https://gohaisee.github.io/basal/"
 license: MIT
-version: "1.1.0"
-date-released: "2026-12-30"
+version: "1.1.1"
+date-released: "2026-12-31"
 keywords:
   - reinforcement-learning
   - contextual-bandits

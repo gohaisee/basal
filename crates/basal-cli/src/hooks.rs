@@ -270,7 +270,8 @@ fn run_pre_tool_value(
     let session_id = extract_session_id(payload);
     let call_id = extract_call_id(payload);
     let cwd = extract_cwd(payload);
-    let (repo_root, entity_id) = resolve_repo_root_and_entity(&cwd);
+    let (repo_root, entity_id) =
+        resolve_target_repo_and_entity(&cwd, payload, &tool_name, &command_or_target);
     let canonical_target = canonicalize_target(&tool_name, &command_or_target);
     let action_id = normalize_action_key(&tool_name, &canonical_target);
 
@@ -389,7 +390,8 @@ fn run_post_tool_value(
     let session_id = extract_session_id(payload);
     let call_id = extract_call_id(payload);
     let cwd = extract_cwd(payload);
-    let (repo_root, entity_id) = resolve_repo_root_and_entity(&cwd);
+    let (repo_root, entity_id) =
+        resolve_target_repo_and_entity(&cwd, payload, &tool_name, &command_or_target);
     let canonical_target = canonicalize_target(&tool_name, &command_or_target);
     let action_id = normalize_action_key(&tool_name, &canonical_target);
 
@@ -484,6 +486,8 @@ fn resolve_format(requested: HookFormat, payload: &JsonValue) -> HookFormat {
     if payload.get("conversationId").is_some()
         || payload.get("conversation_id").is_some()
         || payload.get("toolName").is_some()
+        || payload.get("toolCall").is_some()
+        || payload.get("workspacePaths").is_some()
     {
         HookFormat::Antigravity
     } else {
@@ -503,10 +507,11 @@ fn extract_session_id(payload: &JsonValue) -> String {
 }
 
 /// Extracts per-invocation call ID across Claude Code (`tool_use_id`) and Antigravity
-/// (`toolCallId` / `call_id` / `id`) hook schemas.
+/// (`toolCall.id` / `toolCallId` / `call_id` / `id`) hook schemas.
 fn extract_call_id(payload: &JsonValue) -> String {
     payload
         .get("tool_use_id")
+        .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("id")))
         .or_else(|| payload.get("toolCallId"))
         .or_else(|| payload.get("call_id"))
         .or_else(|| payload.get("id"))
@@ -524,26 +529,127 @@ fn extract_cwd(payload: &JsonValue) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn resolve_repo_root_and_entity(start: &Path) -> (PathBuf, String) {
+fn is_umbrella_root(p: &Path) -> bool {
+    if p == Path::new("/") {
+        return true;
+    }
+    std::env::var("HOME")
+        .ok()
+        .is_some_and(|h| !h.is_empty() && p == Path::new(&h))
+}
+
+fn find_git_root(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
     loop {
         if cur.join(".git").exists() {
-            let name = cur
+            if !is_umbrella_root(&cur) {
+                return Some(cur);
+            }
+            return None;
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_path_against(cwd: &Path, raw: &str) -> PathBuf {
+    let p = expand_tilde(raw.trim().trim_matches('"').trim_matches('\''));
+    if p.is_absolute() { p } else { cwd.join(p) }
+}
+
+fn extract_shell_hint_dir(cwd: &Path, cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Check leading `cd <dir>` before `&&` or `;`.
+    let first_seg = trimmed
+        .split("&&")
+        .next()
+        .unwrap_or(trimmed)
+        .split(';')
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some(rest) = first_seg.strip_prefix("cd ") {
+        let dir_tok = rest.split_whitespace().next().unwrap_or("");
+        if !dir_tok.is_empty() && dir_tok != "-" {
+            return Some(resolve_path_against(cwd, dir_tok));
+        }
+    }
+    // Check `git -C <dir>` anywhere in the command tokens.
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    for i in 0..toks.len() {
+        if toks[i] == "git"
+            && toks.get(i + 1) == Some(&"-C")
+            && let Some(&dir_tok) = toks.get(i + 2)
+            && !dir_tok.is_empty()
+        {
+            return Some(resolve_path_against(cwd, dir_tok));
+        }
+    }
+    None
+}
+
+fn resolve_target_repo_and_entity(
+    cwd: &Path,
+    payload: &JsonValue,
+    tool_name: &str,
+    command_or_target: &str,
+) -> (PathBuf, String) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if is_mutating_file_tool(tool_name) && !command_or_target.trim().is_empty() {
+        let full = resolve_path_against(cwd, command_or_target);
+        let dir = if full.is_dir() {
+            full
+        } else {
+            full.parent().map_or_else(|| cwd.to_path_buf(), Path::to_path_buf)
+        };
+        candidates.push(dir);
+    } else if is_shell_tool(tool_name)
+        && let Some(hint) = extract_shell_hint_dir(cwd, command_or_target)
+    {
+        candidates.push(hint);
+    }
+
+    candidates.push(cwd.to_path_buf());
+    if let Some(arr) = payload.get("workspacePaths").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && !s.is_empty()
+            {
+                candidates.push(PathBuf::from(s));
+            }
+        }
+    }
+
+    for cand in &candidates {
+        if let Some(root) = find_git_root(cand) {
+            let name = root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("repo");
-            let canonical = cur.to_string_lossy();
-            let short = fnv1a_64(canonical.as_bytes()) & 0xffff_ffff;
-            let eid = format!("repo:{name}:{short:08x}");
-            return (cur, eid);
-        }
-        if !cur.pop() {
-            break;
+            let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let short = fnv1a_64(canonical.to_string_lossy().as_bytes()) & 0xffff_ffff;
+            return (canonical, format!("repo:{name}:{short:08x}"));
         }
     }
-    let fallback = start.to_string_lossy();
-    let short = fnv1a_64(fallback.as_bytes()) & 0xffff_ffff;
-    (start.to_path_buf(), format!("dir:{short:08x}"))
+
+    let fallback_path = candidates.first().cloned().unwrap_or_else(|| cwd.to_path_buf());
+    let short = fnv1a_64(fallback_path.to_string_lossy().as_bytes()) & 0xffff_ffff;
+    (fallback_path, format!("dir:{short:08x}"))
 }
 
 fn extract_tool_action(payload: &JsonValue) -> (String, String) {
@@ -551,6 +657,7 @@ fn extract_tool_action(payload: &JsonValue) -> (String, String) {
         .get("tool_name")
         .or_else(|| payload.get("toolName"))
         .or_else(|| payload.get("tool"))
+        .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("name")))
         .and_then(JsonValue::as_str)
         .unwrap_or("unknown_tool")
         .to_string();
@@ -558,7 +665,12 @@ fn extract_tool_action(payload: &JsonValue) -> (String, String) {
     let input = payload
         .get("tool_input")
         .or_else(|| payload.get("arguments"))
-        .or_else(|| payload.get("input"));
+        .or_else(|| payload.get("input"))
+        .or_else(|| {
+            payload
+                .get("toolCall")
+                .and_then(|tc| tc.get("args").or_else(|| tc.get("arguments")))
+        });
 
     let target = input
         .and_then(|v| {
@@ -816,7 +928,7 @@ fn normalize_action_key(tool_name: &str, canonical_target: &str) -> String {
 /// Fast (< 2 ms) bounded deterministic workspace fingerprint covering up to 512 files within
 /// depth 4 (skipping `.git`, `target`, `node_modules`, `.basal*`) plus `.git/index` and `.git/HEAD`.
 fn compute_workspace_fingerprint(repo_root: &Path) -> u64 {
-    if !repo_root.exists() {
+    if !repo_root.exists() || is_umbrella_root(repo_root) || !repo_root.join(".git").exists() {
         return 0;
     }
     let mut file_count = 0_u64;
@@ -840,7 +952,16 @@ fn compute_workspace_fingerprint(repo_root: &Path) -> u64 {
                 || name == "node_modules"
                 || name == "dist"
                 || name == "build"
+                || name == ".gocache"
+                || name == ".review-tree"
+                || name == ".cache"
+                || name == ".pytest_cache"
+                || name == ".ruff_cache"
+                || name == ".scalpel"
+                || name == ".sense"
                 || name.starts_with(".basal")
+                || name.starts_with(".sense")
+                || name.starts_with(".scalpel")
             {
                 continue;
             }
@@ -899,6 +1020,16 @@ fn compute_workspace_fingerprint(repo_root: &Path) -> u64 {
 }
 
 fn detect_tool_failure(payload: &JsonValue) -> bool {
+    if let Some(err_val) = payload.get("error") {
+        let is_non_empty_err = match err_val {
+            JsonValue::Null | JsonValue::Bool(false) => false,
+            JsonValue::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if is_non_empty_err {
+            return true;
+        }
+    }
     if let Some(code) = payload
         .get("exit_code")
         .or_else(|| payload.get("exitCode"))
@@ -1136,6 +1267,89 @@ mod tests {
             run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_test_after_edit_tool),
             "{}",
             "successful Edit post-tool must auto-rehabilitate veto"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_protojson_full_lifecycle_veto_and_rehab() {
+        let root = std::env::temp_dir().join(format!("basal-ag-v111-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("demo-svc");
+        fs::create_dir_all(repo.join(".git")).expect("git dir");
+        let main_go = repo.join("main.go");
+        fs::write(&main_go, "package main\nfunc main() {}\n").expect("write main.go");
+        let state = root.join("state");
+        let repo_str = repo.to_str().expect("repo");
+        let main_str = main_go.to_str().expect("main");
+
+        // 0. Read-only Antigravity `toolCall` must bypass `basal.lock` completely.
+        let pre_ro = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"toolCall":{{"id":"ro1","name":"run_command","args":{{"CommandLine":"find {repo_str} -name '*.go'"}}}}}}"#
+        ))
+        .expect("pre_ro");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Auto, 200, &pre_ro), "{}");
+        assert!(
+            !state.join("basal.lock").exists(),
+            "read-only Antigravity toolCall must not create basal.lock"
+        );
+
+        // 1. Failing `cd <repo> && go test ./...` with top-level `"error": "exit status 1"`.
+        let cmd = format!("cd {repo_str} && go test ./...");
+        let pre1 = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"toolCall":{{"id":"toolu_01","name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
+        ))
+        .expect("pre1");
+        let post1 = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"stepIdx":5,"error":"exit status 1","toolCall":{{"id":"toolu_01","name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
+        ))
+        .expect("post1");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Auto, 200, &pre1), "{}");
+        assert_eq!(run_post_tool_value(&state, 200, &post1), "{}");
+
+        // 2. Blind repeat without editing -> strict 1-time Antigravity `{"decision":"deny",...}`.
+        let pre2 = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"toolCall":{{"id":"toolu_02","name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
+        ))
+        .expect("pre2");
+        let deny_out = run_pre_tool_value(&state, HookFormat::Auto, 200, &pre2);
+        let deny_val = parse_json(&deny_out).expect("deny json");
+        assert_eq!(
+            deny_val.get("decision").and_then(JsonValue::as_str),
+            Some("deny"),
+            "expected Antigravity deny, got: {deny_out}"
+        );
+
+        // 3. Retry immediately after 1-time deny -> fail-open `{}` (no deadlock).
+        let pre3 = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"toolCall":{{"id":"toolu_03","name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
+        ))
+        .expect("pre3");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Auto, 200, &pre3), "{}");
+
+        // 4. Record another failure, then edit via Antigravity `edit_file` (`args.Path`) -> auto-rehab!
+        let post3_fail = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"error":"exit status 1","toolCall":{{"id":"toolu_03","name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
+        ))
+        .expect("post3_fail");
+        assert_eq!(run_post_tool_value(&state, 200, &post3_fail), "{}");
+
+        fs::write(&main_go, "package main\nfunc main() { println(1) }\n").expect("edit main.go");
+        let post_edit = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"toolCall":{{"id":"toolu_04","name":"edit_file","args":{{"Path":"{main_str}"}}}}}}"#
+        ))
+        .expect("post_edit");
+        assert_eq!(run_post_tool_value(&state, 200, &post_edit), "{}");
+
+        let pre4 = parse_json(&format!(
+            r#"{{"conversationId":"ag-1","cwd":"/tmp","workspacePaths":["/tmp"],"toolCall":{{"id":"toolu_05","name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
+        ))
+        .expect("pre4");
+        assert_eq!(
+            run_pre_tool_value(&state, HookFormat::Auto, 200, &pre4),
+            "{}",
+            "Antigravity edit_file must auto-rehabilitate veto"
         );
 
         let _ = fs::remove_dir_all(&root);
