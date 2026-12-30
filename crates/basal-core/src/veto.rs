@@ -241,7 +241,7 @@ impl DomainVetoPool {
         neg_mask: u64,
         sim_threshold: f32,
     ) {
-        let rehab_thresh = (sim_threshold * 0.85).max(0.5);
+        let rehab_thresh = sim_threshold.max(0.82);
         for slot in &mut self.slots {
             if slot.fail_count > 0
                 && slot.action_hash == action_hash
@@ -367,7 +367,7 @@ pub fn entity_rehabilitate_on_success(
     neg_mask: u64,
     sim_threshold: f32,
 ) -> usize {
-    let rehab_thresh = (sim_threshold * 0.85).max(0.5);
+    let rehab_thresh = sim_threshold.max(0.82);
     let mut cleared = 0_usize;
     for slot in slots.iter_mut() {
         if !slot.is_active() || slot.action_hash != action_hash {

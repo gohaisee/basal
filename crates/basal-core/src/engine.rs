@@ -14,16 +14,18 @@ use crate::simd::{axpy, dot, norm_sq};
 use crate::storage::PendingTrace;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::{
-    FileLockGuard, GlobalSnapshot, StoragePaths, WalRecord, append_wal_record, init_or_verify_wal,
-    read_global_checkpoint_gen, read_global_snapshot, read_ope_snapshot, read_pending_snapshot,
-    read_shard, replay_wal_from, reset_wal, write_global_snapshot, write_ope_snapshot,
-    write_pending_snapshot, write_shard,
+    FileLockGuard, GlobalSnapshot, StoragePaths, WalRecord, append_wal_record_cached,
+    init_or_verify_wal, read_global_checkpoint_gen, read_global_snapshot, read_ope_snapshot,
+    read_pending_snapshot, read_shard, replay_wal_from, reset_wal, write_global_snapshot,
+    write_ope_snapshot, write_pending_snapshot, write_shard,
 };
 use crate::veto::{
     DomainVetoPool, entity_is_vetoed, entity_record_veto, entity_rehabilitate_on_success,
     entity_rehabilitate_on_version_bump,
 };
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
@@ -139,6 +141,7 @@ pub struct EngineStats {
     pub hot_entities: usize,
     pub loaded_shards: usize,
     pub pending_traces: usize,
+    pub evicted_pending_traces: u64,
     pub ope_samples: usize,
     pub global_updates: u64,
     pub total_decisions: u64,
@@ -243,21 +246,31 @@ impl EntityArena {
         out
     }
 
-    /// Finds the least-recently-used `count` entity keys via linear scan of active indices.
+    /// Finds the least-recently-used `count` entity keys via bounded top-K scan (`count <= 65`).
     fn oldest_keys(&self, count: usize) -> Vec<u128> {
-        let mut pairs: Vec<(u64, u128)> = Vec::with_capacity(self.live_count);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut best: Vec<(u64, u128)> = Vec::with_capacity(count.min(self.live_count) + 1);
         for (&key, &slot) in &self.index {
             let p = (slot as usize) / PAGE_SIZE;
             let i = (slot as usize) % PAGE_SIZE;
-            if let Some(e) = self.pages.get(p).and_then(|pg| pg.get(i)) {
-                pairs.push((e.last_access_tick, key));
+            let Some(e) = self.pages.get(p).and_then(|pg| pg.get(i)) else {
+                continue;
+            };
+            let tick = e.last_access_tick;
+            if best.len() < count || best.last().is_some_and(|&(max_t, _)| tick < max_t) {
+                let mut pos = best.len();
+                while pos > 0 && best[pos - 1].0 > tick {
+                    pos -= 1;
+                }
+                best.insert(pos, (tick, key));
+                if best.len() > count {
+                    best.pop();
+                }
             }
         }
-        if pairs.len() > count {
-            pairs.select_nth_unstable_by_key(count, |&(tick, _)| tick);
-            pairs.truncate(count);
-        }
-        pairs.into_iter().map(|(_, k)| k).collect()
+        best.into_iter().map(|(_, k)| k).collect()
     }
 }
 
@@ -280,10 +293,15 @@ pub struct Engine {
     wal_offset: u64,
     #[cfg(not(target_arch = "wasm32"))]
     wal_records_since_ckpt: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    wal_file: Option<File>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wal_unsynced_writes: usize,
     next_trace_id: u64,
     access_clock: u64,
     total_decisions: u64,
     total_outcomes: u64,
+    evicted_pending_traces: u64,
     /// Optional synthetic wall-clock override for deterministic TTL / testing.
     clock_override_unix_s: Option<u64>,
 }
@@ -312,10 +330,15 @@ impl Engine {
             wal_offset: 0,
             #[cfg(not(target_arch = "wasm32"))]
             wal_records_since_ckpt: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            wal_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wal_unsynced_writes: 0,
             next_trace_id: 1,
             access_clock: 0,
             total_decisions: 0,
             total_outcomes: 0,
+            evicted_pending_traces: 0,
             clock_override_unix_s: None,
         })
     }
@@ -394,6 +417,8 @@ impl Engine {
         self.dirty_shards.clear();
         self.pending_traces.clear();
         self.wal_records_since_ckpt = 0;
+        self.wal_file = None;
+        self.wal_unsynced_writes = 0;
 
         if let Some(snap) = read_global_snapshot(paths, &self.cfg)? {
             self.checkpoint_gen = snap.checkpoint_gen;
@@ -417,6 +442,8 @@ impl Engine {
             }
             self.pending_traces.insert(trace.trace_id, trace);
         }
+        let now_s = self.now_unix_s();
+        self.enforce_pending_trace_cap(now_s);
 
         // Load checkpointed OPE ring BEFORE replaying uncheckpointed WAL records
         // so OPE history survives auto-checkpoints, flush(), and process restarts cleanly.
@@ -443,15 +470,97 @@ impl Engine {
         }
         let (wal_gen, end_off, records) =
             replay_wal_from(paths, &self.cfg, self.wal_offset, false)?;
-        if wal_gen != self.checkpoint_gen {
+        if wal_gen != self.checkpoint_gen || end_off < self.wal_offset {
             self.reload_from_disk_locked(paths)?;
             return Ok(());
+        }
+        if !records.is_empty() {
+            // Another process appended to WAL; reopen append handle cleanly if needed.
+            self.wal_file = None;
         }
         self.wal_offset = end_off;
         for rec in records {
             self.apply_wal_record_in_memory(rec)?;
         }
         Ok(())
+    }
+
+    /// Synchronizes any WAL or snapshot updates written by sibling processes (e.g. CLI + HTTP).
+    pub fn sync_from_disk(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(paths) = self.storage.clone() {
+            let _lock = FileLockGuard::acquire(&paths.root, self.cfg.lock_timeout_ms)?;
+            self.catch_up_locked(&paths)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_wal_locked(&mut self, paths: &StoragePaths, record: &WalRecord) -> Result<()> {
+        let do_sync = if self.cfg.wal_sync_every > 0 {
+            self.wal_unsynced_writes += 1;
+            if self.wal_unsynced_writes >= self.cfg.wal_sync_every {
+                self.wal_unsynced_writes = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.wal_offset = append_wal_record_cached(paths, &mut self.wal_file, record, do_sync)?;
+        self.wal_records_since_ckpt += 1;
+        self.maybe_auto_checkpoint_locked(paths)
+    }
+
+    /// Enforces the hard `max_pending_traces` cap by pruning TTL-expired traces first and then
+    /// evicting the oldest ~10% batch by lowest `trace_id`.
+    fn enforce_pending_trace_cap(&mut self, now_s: u64) {
+        if self.pending_traces.len() <= self.cfg.max_pending_traces {
+            return;
+        }
+        let ttl = self.cfg.pending_trace_ttl_secs;
+        let before_ttl = self.pending_traces.len();
+        self.pending_traces
+            .retain(|_, t| now_s.saturating_sub(t.created_unix_s) <= ttl);
+        let expired = before_ttl.saturating_sub(self.pending_traces.len());
+        self.evicted_pending_traces = self.evicted_pending_traces.saturating_add(expired as u64);
+
+        if self.pending_traces.len() <= self.cfg.max_pending_traces {
+            return;
+        }
+        let batch = (self.cfg.max_pending_traces / 10).max(1);
+        let target_len = self.cfg.max_pending_traces.saturating_sub(batch);
+        let evict_n = self.pending_traces.len().saturating_sub(target_len);
+        if evict_n == 0 {
+            return;
+        }
+        // Monotonic trace_id bisection avoids extra Vec allocations and sorting monomorphizations.
+        let mut lo = u64::MAX;
+        let mut hi = 0_u64;
+        for &k in self.pending_traces.keys() {
+            if k < lo {
+                lo = k;
+            }
+            if k > hi {
+                hi = k;
+            }
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cnt = self.pending_traces.keys().filter(|&&k| k <= mid).count();
+            if cnt >= evict_n {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let cutoff = lo;
+        let before = self.pending_traces.len();
+        self.pending_traces.retain(|&k, _| k > cutoff);
+        self.evicted_pending_traces = self
+            .evicted_pending_traces
+            .saturating_add(before.saturating_sub(self.pending_traces.len()) as u64);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -471,7 +580,9 @@ impl Engine {
                 let mut phi = [0.0_f32; MAX_D_MODEL];
                 trace.dequantize_into(&mut phi[..self.cfg.d_model]);
                 let trace_id = trace.trace_id;
+                let created_s = trace.created_unix_s;
                 self.pending_traces.insert(trace_id, trace);
+                self.enforce_pending_trace_cap(created_s);
                 self.ensure_entity_loaded_key(entity_key)?;
                 if let Some(e) = self.arena.get_mut(entity_key) {
                     e.decisions = e.decisions.saturating_add(1);
@@ -543,13 +654,15 @@ impl Engine {
             }
         }
         if !self.arena.contains(entity_key) {
-            let fresh = EntityState::new(
+            let mut fresh = EntityState::new(
                 entity_key,
                 self.cfg.d_model,
                 self.cfg.rank_r,
                 self.cfg.lambda_prior_entity,
             );
+            fresh.seen_drift_epoch = self.prior.drift_epoch as u16;
             self.arena.insert(fresh);
+            self.prior.observed_entities = self.prior.observed_entities.saturating_add(1);
         }
         self.maybe_evict_cold(entity_key)?;
         Ok(())
@@ -666,6 +779,24 @@ impl Engine {
                 .arena
                 .get_mut(entity_key)
                 .ok_or_else(|| BasalError::CorruptedData("missing loaded entity".into()))?;
+            // If a population-wide regime shift was detected since this entity last acted,
+            // gently relax its stale personal delta & precision once so it re-adapts rapidly.
+            let cur_epoch = self.prior.drift_epoch as u16;
+            if !self.cfg.disable_hierarchy && ent.seen_drift_epoch != cur_epoch {
+                let (dt_m, dd_m, lu_m) = ent.split_params_mut();
+                for w in dt_m.iter_mut() {
+                    *w *= 0.45;
+                }
+                for di in dd_m.iter_mut() {
+                    *di = (*di * 0.35 + 0.65 * self.cfg.lambda_prior_entity)
+                        .max(self.cfg.lambda_min);
+                }
+                for ui in lu_m.iter_mut() {
+                    *ui *= 0.50;
+                }
+                ent.seen_drift_epoch = cur_epoch;
+                ent.dirty = true;
+            }
             ent.last_access_tick = tick;
             ent.decisions = ent.decisions.saturating_add(1);
 
@@ -859,6 +990,23 @@ impl Engine {
                     q_probs.push((1.0 - GAMMA_FLOOR) * (w * inv_sum) + floor_share);
                 }
 
+                // When steering away from a non-vetoed baseline, reserve a fixed baseline audit
+                // share inside `epsilon_explore` so `AuditOPE` never suffers `ESS_0` collapse
+                // under high steer rates (propensity remains exact and vetoed actions stay at 0).
+                const PROP_AUDIT_SHARE: f32 = 0.25;
+                if mode == DecisionMode::Steer
+                    && !prop_vetoed
+                    && let Some(prop_pos) = safe_indices.iter().position(|&idx| idx == prop_idx)
+                {
+                    for (pos, prob) in q_probs.iter_mut().enumerate() {
+                        if pos == prop_pos {
+                            *prob = PROP_AUDIT_SHARE + (1.0 - PROP_AUDIT_SHARE) * (*prob);
+                        } else {
+                            *prob *= 1.0 - PROP_AUDIT_SHARE;
+                        }
+                    }
+                }
+
                 let u_draw = uniform_f32(mix64(trace_id ^ 0x4b1d_7e23_9c05_11a7));
                 let chosen = if u_draw < eps {
                     let u_cat = uniform_f32(mix64(trace_id ^ 0x8d2a_55f1_3310_4e9b));
@@ -943,20 +1091,23 @@ impl Engine {
         }
 
         self.pending_traces.insert(trace_id, trace.clone());
+        self.enforce_pending_trace_cap(now_s);
         self.total_decisions = self.total_decisions.saturating_add(1);
 
         // Prune expired pending traces periodically (every 512 decisions).
         if self.total_decisions.is_multiple_of(512) {
             let ttl = self.cfg.pending_trace_ttl_secs;
+            let before = self.pending_traces.len();
             self.pending_traces
                 .retain(|_, t| now_s.saturating_sub(t.created_unix_s) <= ttl);
+            self.evicted_pending_traces = self
+                .evicted_pending_traces
+                .saturating_add(before.saturating_sub(self.pending_traces.len()) as u64);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(paths) = self.storage.clone() {
-            self.wal_offset = append_wal_record(&paths, &WalRecord::DecideTrace(trace))?;
-            self.wal_records_since_ckpt += 1;
-            self.maybe_auto_checkpoint_locked(&paths)?;
+            self.append_wal_locked(&paths, &WalRecord::DecideTrace(trace))?;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = trace;
@@ -1007,7 +1158,7 @@ impl Engine {
         if applied
             && let Some(paths) = self.storage.clone()
         {
-            self.wal_offset = append_wal_record(
+            self.append_wal_locked(
                 &paths,
                 &WalRecord::Outcome {
                     trace_id: normalized.trace_id,
@@ -1018,8 +1169,6 @@ impl Engine {
                     now_unix_s: now_s,
                 },
             )?;
-            self.wal_records_since_ckpt += 1;
-            self.maybe_auto_checkpoint_locked(&paths)?;
         }
         Ok(applied)
     }
@@ -1066,7 +1215,7 @@ impl Engine {
         }
 
         // Compute current prediction and TD error.
-        let (td_error, effective_beta_e, drift_step_boost, episode_slots) = {
+        let (q_cur_val, td_error, effective_beta_e, drift_step_boost, episode_slots) = {
             let ent = self
                 .arena
                 .get_mut(trace.entity_key)
@@ -1104,8 +1253,8 @@ impl Engine {
                 (1.0_f32, 1.0_f32)
             } else {
                 let drift_signal = ent.td_bias_ema.abs();
-                if drift_signal > 0.60 {
-                    let t = ((drift_signal - 0.60) / 0.28).clamp(0.0, 1.0);
+                if drift_signal > 0.64 {
+                    let t = ((drift_signal - 0.64) / 0.28).clamp(0.0, 1.0);
                     let b = self.cfg.beta * (1.0 - t) + self.cfg.beta_drift * t;
                     (b, 1.0 + 5.0 * t)
                 } else {
@@ -1122,8 +1271,16 @@ impl Engine {
                         active.push((idx, meta.trace_id));
                     }
                 }
-                // Sort newest -> oldest so lag k = 0 is terminal step, k = 5 is step 1.
-                active.sort_by_key(|a| std::cmp::Reverse(a.1));
+                // Sort newest -> oldest (`len <= 8`, tiny insertion sort).
+                for i in 1..active.len() {
+                    let cur = active[i];
+                    let mut j = i;
+                    while j > 0 && active[j - 1].1 < cur.1 {
+                        active[j] = active[j - 1];
+                        j -= 1;
+                    }
+                    active[j] = cur;
+                }
                 let gl = self.cfg.gamma * self.cfg.td_lambda;
                 let mut w = 1.0_f32;
                 for (slot_idx, slot_trace_id) in active {
@@ -1134,7 +1291,7 @@ impl Engine {
                 }
             }
 
-            (delta, eff_beta, step_boost, ep_list)
+            (q_cur, delta, eff_beta, step_boost, ep_list)
         };
 
         let is_catastrophic = input.catastrophic
@@ -1295,32 +1452,84 @@ impl Engine {
             );
         }
 
-        // 3. Slow global prior update with its own DPLR preconditioner.
+        // 3. Slow global prior update with Signed Population Drift CUSUM (independent of hot RAM arena size).
         if !self.cfg.disable_hierarchy {
             let q_global = dot(&self.prior.theta[..d], &phi[..d])
                 .clamp(self.cfg.reward_min, self.cfg.reward_max);
             let delta_g = (reward - q_global).clamp(-self.cfg.delta_max, self.cfg.delta_max);
-            // Slow timescale for global prior: scale forgetting rate by active entity count
-            // so 1-entity services adapt at `beta`, while N-entity populations preserve a
-            // stable multi-turn global prior without wiping rare actions every few hundred users.
-            let n_ent = (self.arena.len().max(1) as f32).min(5_000.0);
+
+            // Deterministic population scale persisted in GlobalPrior (never tied to arena.len()).
+            let n_ent = if self.cfg.global_timescale > 0.0 {
+                self.cfg.global_timescale.clamp(1.0, 5_000.0)
+            } else {
+                (self.prior.observed_entities.max(1) as f32).min(5_000.0)
+            };
+
+            // Unbiased Population Page-Hinkley / CUSUM:
+            // - `err_ema` is updated UNCONDITIONALLY over all non-explored outcomes (zero selection bias).
+            // - `cusum` only accumulates on positive predictions (`q_cur_val > 0.10`) so cold-start or
+            //   post-reset `theta ~ 0` on negative baselines can NEVER self-trigger a reset loop.
+            let is_recommended_exec = (trace.flags & PendingTrace::FLAG_EXEC_IS_REC) != 0;
+            let min_warmup = (n_ent as u64).max(200);
+            if self.cfg.beta < 0.999_999
+                && !is_catastrophic
+                && n_ent > 4.0
+                && is_recommended_exec
+            {
+                self.prior.err_ema = 0.98 * self.prior.err_ema + 0.02 * td_error;
+                if self.prior.updates >= min_warmup && self.prior.drift_steps_remaining == 0 {
+                    const POP_CUSUM_SLACK: f32 = 0.30;
+                    const POP_CUSUM_THRESH: f32 = 12.0;
+                    if q_cur_val > 0.10 {
+                        let neg_surprise = (-td_error) - POP_CUSUM_SLACK;
+                        self.prior.cusum = (self.prior.cusum + neg_surprise).max(0.0);
+                    } else {
+                        self.prior.cusum = (self.prior.cusum - 0.15).max(0.0);
+                    }
+                    if self.prior.cusum >= POP_CUSUM_THRESH && self.prior.err_ema < -0.40 {
+                        self.prior.cusum = 0.0;
+                        self.prior.err_ema = 0.0;
+                        self.prior.drift_epoch = self.prior.drift_epoch.wrapping_add(1);
+                        self.prior.drift_steps_remaining = (n_ent as u32).clamp(80, 320);
+                        // Relax stale global prior & cap over-confident precision so 160..100k
+                        // entity fleets honestly raise uncertainty and re-learn rapidly.
+                        let d_cap = self.cfg.lambda_prior_global * 2.5;
+                        for d_i in &mut self.prior.diag_d[..d] {
+                            *d_i = (*d_i * 0.10 + 0.90 * self.cfg.lambda_prior_global)
+                                .min(d_cap)
+                                .max(self.cfg.lambda_min);
+                        }
+                        for u_i in &mut self.prior.low_rank_u[..(r * d)] {
+                            *u_i *= 0.25;
+                        }
+                        for w in &mut self.prior.theta[..d] {
+                            *w *= 0.25;
+                        }
+                    }
+                }
+            }
+
+            let pop_drift_active = self.prior.drift_steps_remaining > 0;
+            if pop_drift_active {
+                self.prior.drift_steps_remaining =
+                    self.prior.drift_steps_remaining.saturating_sub(1);
+            }
+
             let base_g = 1.0 - (1.0 - self.cfg.beta) / n_ent;
-            let beta_g = if self.cfg.beta >= 0.999_999 {
-                1.0
+            let (beta_g, g_boost, g_relax) = if self.cfg.beta >= 0.999_999 {
+                (1.0_f32, 1.0_f32, 1.0_f32)
+            } else if pop_drift_active {
+                let fast_b = (1.0 - (1.0 - self.cfg.beta_drift) / n_ent.sqrt().max(1.0))
+                    .clamp(self.cfg.beta_drift, 0.992);
+                (fast_b, 2.5_f32, 0.995_f32)
             } else if drift_step_boost > 1.0 && n_ent <= 4.0 {
                 let t = ((drift_step_boost - 1.0) / 5.0).clamp(0.0, 1.0);
-                base_g * (1.0 - t) + self.cfg.beta_drift * t
+                let b = base_g * (1.0 - t) + self.cfg.beta_drift * t;
+                (b, 1.0 + 0.45 * (drift_step_boost - 1.0), 1.0 - 0.08 * t)
             } else {
-                base_g
+                (base_g, 1.0_f32, 1.0_f32)
             };
-            let g_boost = if drift_step_boost > 1.0 && n_ent <= 4.0 {
-                1.0 + 0.45 * (drift_step_boost - 1.0)
-            } else {
-                1.0
-            };
-            if drift_step_boost > 1.0 && n_ent <= 4.0 {
-                let t = ((drift_step_boost - 1.0) / 5.0).clamp(0.0, 1.0);
-                let g_relax = 1.0 - 0.08 * t;
+            if g_relax < 1.0 {
                 for w in &mut self.prior.theta[..d] {
                     *w *= g_relax;
                 }
@@ -1407,10 +1616,7 @@ impl Engine {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(paths) = self.storage.clone() {
-            self.wal_offset =
-                append_wal_record(&paths, &WalRecord::BumpVersion { entity_key })?;
-            self.wal_records_since_ckpt += 1;
-            self.maybe_auto_checkpoint_locked(&paths)?;
+            self.append_wal_locked(&paths, &WalRecord::BumpVersion { entity_key })?;
         }
         Ok(new_ver)
     }
@@ -1447,6 +1653,7 @@ impl Engine {
             hot_entities: self.arena.len(),
             loaded_shards: self.loaded_shards.len(),
             pending_traces: self.pending_traces.len(),
+            evicted_pending_traces: self.evicted_pending_traces,
             ope_samples: self.ope.len(),
             global_updates: self.prior.updates,
             total_decisions: self.total_decisions,
@@ -1522,6 +1729,9 @@ impl Engine {
                 domain_vetoes: self.domain_vetoes.clone(),
             },
         )?;
+        // Drop cached WAL handle before atomic WAL reset so next append opens the fresh inode.
+        self.wal_file = None;
+        self.wal_unsynced_writes = 0;
         reset_wal(paths, &self.cfg, new_gen)?;
         self.checkpoint_gen = new_gen;
         self.wal_offset = crate::storage::BWAL_HEADER_LEN;
@@ -1655,6 +1865,86 @@ mod tests {
             assert_eq!(df.mode, DecisionMode::Steer);
             assert_eq!(dt.recommended_action_id, "deload_soft");
             assert_eq!(dt.mode, DecisionMode::Steer);
+        }
+    }
+
+    #[test]
+    fn shifted_threshold_xor_reversal_test() {
+        // Both x = +0.10 and x = +0.40 are positive, but optimal action reverses around x = +0.25!
+        let cfg = EngineConfig {
+            epsilon_explore: 0.0,
+            ..EngineConfig::balanced()
+        };
+        let Ok(mut engine) = Engine::in_memory(cfg) else {
+            return;
+        };
+        let cands = [
+            ActionCandidate {
+                action_id: "push_hard",
+                action_vec: None,
+            },
+            ActionCandidate {
+                action_id: "deload_soft",
+                action_vec: None,
+            },
+        ];
+        let xs = [-0.30_f32, 0.10_f32, 0.40_f32, 0.75_f32];
+        for step in 0..160_usize {
+            let x = xs[step % xs.len()];
+            let sv = [x];
+            let ctx = ContextInput {
+                state_vec: Some(&sv),
+                ..Default::default()
+            };
+            let prop = (step / xs.len()) % 2;
+            if let Ok(dec) = engine.decide("athlete_shifted", &ctx, &cands, Some(prop), None) {
+                let high_fatigue = x > 0.25;
+                let reward = match (high_fatigue, dec.executed_action_id.as_str()) {
+                    (false, "push_hard") => 1.0,
+                    (false, "deload_soft") => -0.6,
+                    (true, "push_hard") => -1.0,
+                    (true, "deload_soft") => 1.0,
+                    _ => 0.0,
+                };
+                let _ = engine.outcome(OutcomeInput::simple(dec.trace_id, reward));
+            }
+        }
+
+        // Verify separation on x = +0.10 (<= +0.25 -> push_hard) vs x = +0.40 (> +0.25 -> deload_soft).
+        let low_pos = [0.10_f32];
+        let high_pos = [0.40_f32];
+        let d_low = engine.decide(
+            "athlete_shifted",
+            &ContextInput {
+                state_vec: Some(&low_pos),
+                ..Default::default()
+            },
+            &cands,
+            Some(1),
+            None,
+        );
+        let d_high = engine.decide(
+            "athlete_shifted",
+            &ContextInput {
+                state_vec: Some(&high_pos),
+                ..Default::default()
+            },
+            &cands,
+            Some(0),
+            None,
+        );
+        assert!(d_low.is_ok() && d_high.is_ok());
+        if let (Ok(dl), Ok(dh)) = (d_low, d_high) {
+            assert_eq!(
+                dl.recommended_action_id, "push_hard",
+                "x=+0.10 (<= +0.25) should pick push_hard, evals={:?}",
+                dl.candidates
+            );
+            assert_eq!(
+                dh.recommended_action_id, "deload_soft",
+                "x=+0.40 (> +0.25) should pick deload_soft, evals={:?}",
+                dh.candidates
+            );
         }
     }
 

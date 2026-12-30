@@ -73,10 +73,12 @@ impl CrossFeatureEncoder {
             )));
         }
 
-        let mut sketch = [0.0_f32; STATE_SKETCH_DIM];
-        let mut ctx64 = [0.0_f32; 64];
+        let mut num_sketch = [0.0_f32; STATE_SKETCH_DIM];
+        let mut text_sketch = [0.0_f32; STATE_SKETCH_DIM];
+        let mut num_ctx64 = [0.0_f32; 64];
+        let mut text_ctx64 = [0.0_f32; 64];
 
-        // 1. Numeric state vector.
+        // 1. Numeric state vector (+ piecewise hinge/thermometer basis for shifted thresholds).
         if let Some(vec) = input.state_vec {
             for (i, &raw) in vec.iter().enumerate() {
                 if !raw.is_finite() || raw == 0.0 {
@@ -84,24 +86,27 @@ impl CrossFeatureEncoder {
                 }
                 let val = squash(raw);
                 if i < STATE_SKETCH_DIM {
-                    sketch[i] += val;
+                    num_sketch[i] += val;
                 } else {
                     let h = mix64(0x7a12_3456_u64 ^ (i as u64));
                     let idx = (h as usize) % STATE_SKETCH_DIM;
                     let sign = if (h >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
-                    sketch[idx] += sign * val;
+                    num_sketch[idx] += sign * val;
+                }
+                if i < 8 {
+                    project_hinge_basis(0x51a7_e000_u64 ^ (i as u64), val, &mut num_sketch);
                 }
                 // Spread numeric coordinates across 64 ternary bins for high-resolution sign matching.
                 for k in 0_u64..4 {
                     let h = mix64((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (k << 48) ^ 0x55aa);
                     let bit = (h as usize) & 63;
                     let sign = if ((h >> 62) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-                    ctx64[bit] += sign * val;
+                    num_ctx64[bit] += sign * val;
                 }
             }
         }
 
-        // 2. Named numeric scalars.
+        // 2. Named numeric scalars (+ piecewise hinge/thermometer basis).
         for &(name, raw) in input.scalars {
             if !raw.is_finite() || raw == 0.0 {
                 continue;
@@ -112,34 +117,67 @@ impl CrossFeatureEncoder {
                 let h = mix64(h_base ^ k.wrapping_mul(0x517c_c1b7_2722_0a95));
                 let idx = (h as usize) % STATE_SKETCH_DIM;
                 let sign = if (h >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
-                sketch[idx] += sign * val * 0.707_106_77;
+                num_sketch[idx] += sign * val * 0.707_106_77;
             }
+            project_hinge_basis(h_base ^ 0x9988_7766_u64, val, &mut num_sketch);
             for k in 0_u64..3 {
                 let h = mix64(h_base ^ (k + 17).wrapping_mul(0x2545_f491_4f6c_dd1d));
                 let bit = (h as usize) & 63;
                 let sign = if ((h >> 62) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-                ctx64[bit] += sign * val;
+                num_ctx64[bit] += sign * val;
             }
         }
 
         // 3. Full Unicode text tokenization (strictly char-based, RU + EN + code + flags + emoji).
-        if let Some(text) = input.text {
-            self.accumulate_text_features(text, &mut sketch, &mut ctx64);
+        // When discrete text tokens are present, isolate `ternary_pos/neg` strictly from continuous
+        // `state_vec` noise so precedent vetoes match exact discrete contexts across all entities.
+        let has_text_tokens = if let Some(text) = input.text {
+            self.accumulate_text_features(text, &mut text_sketch, &mut text_ctx64)
+        } else {
+            false
+        };
+
+        // Modality-balanced normalization: normalize numeric and text sketches independently before
+        // combining so verbose text metadata never drowns out continuous `state_vec` / `scalars`.
+        let num_norm = norm_sq(&num_sketch).sqrt();
+        let text_norm = norm_sq(&text_sketch).sqrt();
+        let mut sketch = [0.0_f32; STATE_SKETCH_DIM];
+        if num_norm > 1e-7 && text_norm > 1e-7 {
+            let inv_n = 0.75 / num_norm;
+            let inv_t = 0.66 / text_norm;
+            for ((dst, &ns), &ts) in sketch
+                .iter_mut()
+                .zip(num_sketch.iter())
+                .zip(text_sketch.iter())
+            {
+                *dst = ns * inv_n + ts * inv_t;
+            }
+        } else if num_norm > 1e-7 {
+            let inv_n = 1.0 / num_norm;
+            for (dst, &ns) in sketch.iter_mut().zip(num_sketch.iter()) {
+                *dst = ns * inv_n;
+            }
+        } else if text_norm > 1e-7 {
+            let inv_t = 1.0 / text_norm;
+            for (dst, &ts) in sketch.iter_mut().zip(text_sketch.iter()) {
+                *dst = ts * inv_t;
+            }
         }
 
         let norm = norm_sq(&sketch).sqrt();
         let has_signal = norm > 1e-7;
         if has_signal {
-            // Smoothly normalize: keep proportional magnitude for small signals, cap unit L2 norm.
-            let inv = 1.0 / norm.max(1.0);
-            // Boost small text/vector norms cleanly to unit norm so cross-features have consistent scale.
-            let scale = if norm < 1.0 { 1.0 / norm } else { inv };
+            let inv = 1.0 / norm;
             for x in &mut sketch {
-                *x *= scale;
+                *x *= inv;
             }
         }
 
-        let (ternary_pos, ternary_neg) = quantize_ternary_64(&ctx64);
+        let (ternary_pos, ternary_neg) = if has_text_tokens {
+            quantize_ternary_64(&text_ctx64)
+        } else {
+            quantize_ternary_64(&num_ctx64)
+        };
 
         Ok(EncodedContext {
             state_sketch: sketch,
@@ -272,38 +310,64 @@ impl CrossFeatureEncoder {
         text: &str,
         sketch: &mut [f32; STATE_SKETCH_DIM],
         ctx64: &mut [f32; 64],
-    ) {
+    ) -> bool {
         let mut prev_tok_hash: Option<u64> = None;
+        let mut has_tokens = false;
         let mut tok_buf = String::with_capacity(64);
         let mut char_buf: Vec<char> = Vec::with_capacity(32);
 
         let flush_token = |tok: &mut String,
                            chars: &mut Vec<char>,
                            prev: &mut Option<u64>,
+                           any_tok: &mut bool,
                            sk: &mut [f32; STATE_SKETCH_DIM],
                            c64: &mut [f32; 64]| {
             if tok.is_empty() {
                 return;
             }
-            let is_ident_or_code = tok.contains('_')
+            *any_tok = true;
+            let has_eq = tok.contains('=');
+            let has_digit = chars.iter().any(|c| c.is_ascii_digit());
+            let is_ident_or_code = has_eq
+                || has_digit
+                || tok.contains('_')
                 || tok.contains('-')
                 || tok.contains('/')
                 || tok.contains('.')
-                || tok.contains(':')
-                || chars.iter().any(|c| c.is_ascii_digit());
-            let weight = if is_ident_or_code { 1.45_f32 } else { 1.0_f32 };
+                || tok.contains(':');
+            let weight = if has_eq && has_digit {
+                1.95_f32
+            } else if is_ident_or_code {
+                1.50_f32
+            } else {
+                1.0_f32
+            };
             let h_tok = fnv1a_64(tok.as_bytes());
-            add_hashed_feature(h_tok, weight, sk, c64);
+            add_hashed_token(h_tok, weight, 4, sk, c64);
+
+            // For `key=value` tokens, also project the value into the continuous `state_sketch`
+            // with reduced weight (never into `ctx64`, keeping discrete veto keys collision-free).
+            if has_eq
+                && let Some((_, val_part)) = tok.split_once('=')
+                && !val_part.is_empty()
+            {
+                let h_val = fnv1a_64(val_part.as_bytes()) ^ 0x7711_3355_u64;
+                let h0 = mix64(h_val ^ 0x1357_9bdf);
+                let idx0 = (h0 as usize) % STATE_SKETCH_DIM;
+                let sign0 = if (h0 >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+                sk[idx0] += sign0 * 0.45;
+            }
 
             // Word bigram for sequential command/error context.
             if let Some(prev_h) = *prev {
                 let h_bi = mix64(prev_h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ h_tok ^ 0xb16a);
-                add_hashed_feature(h_bi, 0.85, sk, c64);
+                add_hashed_token(h_bi, 0.85, 2, sk, c64);
             }
             *prev = Some(h_tok);
 
-            // Character 3-grams for morphological robustness (Cyrillic, Latin, typos).
-            if chars.len() >= 4 {
+            // Character 3-grams strictly for natural words without digits or `=`
+            // (prevents version/ID collisions like `ios_18.2` vs `ios_18.4`).
+            if !has_eq && !has_digit && chars.len() >= 4 {
                 let limit = chars.len().min(24);
                 for win in chars[..limit].windows(3) {
                     let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -311,7 +375,7 @@ impl CrossFeatureEncoder {
                         h ^= u64::from(ch as u32);
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     }
-                    add_hashed_feature(mix64(h ^ 0x36aa), 0.35, sk, c64);
+                    add_hashed_token(mix64(h ^ 0x36aa), 0.35, 1, sk, c64);
                 }
             }
 
@@ -328,16 +392,31 @@ impl CrossFeatureEncoder {
                     }
                 }
             } else {
-                flush_token(&mut tok_buf, &mut char_buf, &mut prev_tok_hash, sketch, ctx64);
+                flush_token(
+                    &mut tok_buf,
+                    &mut char_buf,
+                    &mut prev_tok_hash,
+                    &mut has_tokens,
+                    sketch,
+                    ctx64,
+                );
             }
         }
-        flush_token(&mut tok_buf, &mut char_buf, &mut prev_tok_hash, sketch, ctx64);
+        flush_token(
+            &mut tok_buf,
+            &mut char_buf,
+            &mut prev_tok_hash,
+            &mut has_tokens,
+            sketch,
+            ctx64,
+        );
+        has_tokens
     }
 }
 
 #[inline]
 fn is_token_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.' | ':')
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.' | ':' | '=')
 }
 
 #[inline]
@@ -345,10 +424,43 @@ fn squash(x: f32) -> f32 {
     x / (1.0 + x.abs())
 }
 
+/// Zero-at-zero piecewise-smooth hinge / thermometer basis over squashed values in `(-1, 1)`.
+/// Thresholds `t in {0.18, 0.50}` (covering `raw in {-1.0, -0.22, +0.22, +1.0}`) are decomposed
+/// into orthogonal odd (`pos - neg`) and even (`pos + neg`) components, spanning all 4 unilateral
+/// hinges (`val < -0.50`, `val < -0.18`, `val > +0.18`, `val > +0.50`) while preserving strong
+/// antipodal sign reversal (`cross_dot < -0.55`) and zero heap allocations.
 #[inline]
-fn add_hashed_feature(
+fn project_hinge_basis(key_hash: u64, val: f32, sketch: &mut [f32; STATE_SKETCH_DIM]) {
+    const THRESHOLDS: [f32; 2] = [0.18, 0.50];
+    const ODD_WEIGHT: f32 = 0.48;
+    const EVEN_WEIGHT: f32 = 0.26;
+    const HINGE_SLOTS: usize = STATE_SKETCH_DIM - 8;
+
+    for (k, &t) in THRESHOLDS.iter().enumerate() {
+        let pos = ((val - t) * 5.0).clamp(0.0, 1.0);
+        let neg = ((-val - t) * 5.0).clamp(0.0, 1.0);
+        let odd = pos - neg;
+        let even = pos + neg;
+        if odd.abs() > 1e-6 {
+            let h_odd = mix64(key_hash ^ ((k as u64 * 2 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            let idx = 8 + ((h_odd as usize) % HINGE_SLOTS);
+            let sign = if (h_odd >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+            sketch[idx] += sign * odd * ODD_WEIGHT;
+        }
+        if even > 1e-6 {
+            let h_even = mix64(key_hash ^ ((k as u64 * 2 + 2).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            let idx = 8 + ((h_even as usize) % HINGE_SLOTS);
+            let sign = if (h_even >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+            sketch[idx] += sign * even * EVEN_WEIGHT;
+        }
+    }
+}
+
+#[inline]
+fn add_hashed_token(
     h_base: u64,
     weight: f32,
+    ctx_spread: u64,
     sketch: &mut [f32; STATE_SKETCH_DIM],
     ctx64: &mut [f32; 64],
 ) {
@@ -357,10 +469,12 @@ fn add_hashed_feature(
     let sign0 = if (h0 >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
     sketch[idx0] += sign0 * weight;
 
-    let h1 = mix64(h_base ^ 0x2468_ace0);
-    let bit = (h1 as usize) & 63;
-    let sign1 = if (h1 >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
-    ctx64[bit] += sign1 * weight;
+    for k in 0..ctx_spread {
+        let h1 = mix64(h_base ^ 0x2468_ace0 ^ k.wrapping_mul(0x517c_c1b7_2722_0a95));
+        let bit = (h1 as usize) & 63;
+        let sign1 = if (h1 >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+        ctx64[bit] += sign1 * weight;
+    }
 }
 
 /// Quantizes a 64-dim context sketch into a 128-bit ternary fingerprint keeping the top ~66%
@@ -378,7 +492,20 @@ pub fn quantize_ternary_64(v: &[f32; 64]) -> (u64, u64) {
     if non_zero == 0 {
         return (0, 0);
     }
-    mags.sort_by(f32::total_cmp);
+    // Shell sort on fixed 64-element stack array (fast and zero std::slice::sort codegen overhead).
+    let mut gap = 32_usize;
+    while gap > 0 {
+        for i in gap..64 {
+            let v_i = mags[i];
+            let mut j = i;
+            while j >= gap && mags[j - gap] > v_i {
+                mags[j] = mags[j - gap];
+                j -= gap;
+            }
+            mags[j] = v_i;
+        }
+        gap /= 2;
+    }
     // Threshold at the 34th percentile of non-zero magnitudes -> retains top ~66%.
     let zero_count = 64 - non_zero;
     let skip = (non_zero / 3).min(non_zero.saturating_sub(1));

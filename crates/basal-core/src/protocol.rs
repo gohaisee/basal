@@ -8,60 +8,99 @@ use crate::json::{JsonValue, parse_json};
 use crate::ope::OpeReport;
 
 /// Parses optional config overrides from a JSON object (empty or null yields default config).
+///
+/// Supports `"preset": "balanced" | "router" | "guard"` as the base configuration before
+/// applying individual field overrides, covers every field of `EngineConfig`, and rejects
+/// unknown keys with `BasalError::InvalidConfig`.
 pub fn config_from_json(json_str: &str) -> Result<EngineConfig> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(EngineConfig::default());
     }
     let val = parse_json(trimmed)?;
-    let mut cfg = EngineConfig::default();
-    if let Some(v) = val.get("d_model").and_then(JsonValue::as_u64) {
-        cfg.d_model = v as usize;
+    let entries = val
+        .as_object()
+        .ok_or_else(|| BasalError::InvalidConfig("config JSON must be an object".into()))?;
+
+    let mut cfg = if let Some(preset_val) = val.get("preset") {
+        let name = preset_val
+            .as_str()
+            .ok_or_else(|| BasalError::InvalidConfig("field 'preset' must be a string".into()))?;
+        EngineConfig::from_preset(name)?
+    } else {
+        EngineConfig::default()
+    };
+
+    #[inline(never)]
+    fn cfg_field_err(prefix: &str, k: &str, suffix: &str) -> BasalError {
+        let mut msg = String::with_capacity(prefix.len() + k.len() + suffix.len());
+        msg.push_str(prefix);
+        msg.push_str(k);
+        msg.push_str(suffix);
+        BasalError::InvalidConfig(msg)
     }
-    if let Some(v) = val.get("rank_r").and_then(JsonValue::as_u64) {
-        cfg.rank_r = v as usize;
+    #[inline(never)]
+    fn req_u64(k: &str, v: &JsonValue) -> Result<u64> {
+        v.as_u64()
+            .ok_or_else(|| cfg_field_err("field '", k, "' must be a non-negative integer"))
     }
-    if let Some(v) = val.get("beta").and_then(JsonValue::as_f64) {
-        cfg.beta = v as f32;
+    #[inline(never)]
+    fn req_f32(k: &str, v: &JsonValue) -> Result<f32> {
+        v.as_f64()
+            .map(|n| n as f32)
+            .ok_or_else(|| cfg_field_err("field '", k, "' must be a number"))
     }
-    if let Some(v) = val.get("beta_drift").and_then(JsonValue::as_f64) {
-        cfg.beta_drift = v as f32;
+    #[inline(never)]
+    fn req_bool(k: &str, v: &JsonValue) -> Result<bool> {
+        v.as_bool()
+            .ok_or_else(|| cfg_field_err("field '", k, "' must be a boolean"))
     }
-    if let Some(v) = val.get("epsilon_explore").and_then(JsonValue::as_f64) {
-        cfg.epsilon_explore = v as f32;
-    }
-    if let Some(v) = val.get("z_alpha").and_then(JsonValue::as_f64) {
-        cfg.z_alpha = v as f32;
-    }
-    if let Some(v) = val.get("min_advantage_margin").and_then(JsonValue::as_f64) {
-        cfg.min_advantage_margin = v as f32;
-    }
-    if let Some(v) = val.get("gamma").and_then(JsonValue::as_f64) {
-        cfg.gamma = v as f32;
-    }
-    if let Some(v) = val.get("td_lambda").and_then(JsonValue::as_f64) {
-        cfg.td_lambda = v as f32;
-    }
-    if let Some(v) = val.get("catastrophic_threshold").and_then(JsonValue::as_f64) {
-        cfg.catastrophic_threshold = v as f32;
-    }
-    if let Some(v) = val.get("tau_het_sq").and_then(JsonValue::as_f64) {
-        cfg.tau_het_sq = v as f32;
-    }
-    if let Some(v) = val.get("veto_ttl_secs").and_then(JsonValue::as_u64) {
-        cfg.veto_ttl_secs = v;
-    }
-    if let Some(v) = val.get("max_hot_entities").and_then(JsonValue::as_u64) {
-        cfg.max_hot_entities = v as usize;
-    }
-    if let Some(v) = val.get("lock_timeout_ms").and_then(JsonValue::as_u64) {
-        cfg.lock_timeout_ms = v;
-    }
-    if let Some(v) = val.get("disable_hierarchy").and_then(JsonValue::as_bool) {
-        cfg.disable_hierarchy = v;
-    }
-    if let Some(v) = val.get("disable_cross_features").and_then(JsonValue::as_bool) {
-        cfg.disable_cross_features = v;
+
+    for (k, v) in entries {
+        match k.as_str() {
+            "preset" => {}
+            "d_model" => cfg.d_model = req_u64(k, v)? as usize,
+            "rank_r" => cfg.rank_r = req_u64(k, v)? as usize,
+            "beta" => cfg.beta = req_f32(k, v)?,
+            "beta_drift" => cfg.beta_drift = req_f32(k, v)?,
+            "lambda_prior_entity" => cfg.lambda_prior_entity = req_f32(k, v)?,
+            "lambda_prior_global" => cfg.lambda_prior_global = req_f32(k, v)?,
+            "lambda_min" => cfg.lambda_min = req_f32(k, v)?,
+            "tau_het_sq" => cfg.tau_het_sq = req_f32(k, v)?,
+            "eta_entity" => cfg.eta_entity = req_f32(k, v)?,
+            "eta_global" => cfg.eta_global = req_f32(k, v)?,
+            "shrink_mu" => cfg.shrink_mu = req_f32(k, v)?,
+            "max_delta_norm" => cfg.max_delta_norm = req_f32(k, v)?,
+            "max_global_norm" => cfg.max_global_norm = req_f32(k, v)?,
+            "reward_min" => cfg.reward_min = req_f32(k, v)?,
+            "reward_max" => cfg.reward_max = req_f32(k, v)?,
+            "delta_max" => cfg.delta_max = req_f32(k, v)?,
+            "gamma" => cfg.gamma = req_f32(k, v)?,
+            "td_lambda" => cfg.td_lambda = req_f32(k, v)?,
+            "z_alpha" => cfg.z_alpha = req_f32(k, v)?,
+            "alpha_lcb" => cfg.alpha_lcb = req_f32(k, v)?,
+            "alpha_ucb" => cfg.alpha_ucb = req_f32(k, v)?,
+            "min_advantage_margin" => cfg.min_advantage_margin = req_f32(k, v)?,
+            "epsilon_explore" => cfg.epsilon_explore = req_f32(k, v)?,
+            "catastrophic_threshold" => cfg.catastrophic_threshold = req_f32(k, v)?,
+            "veto_similarity_threshold" => cfg.veto_similarity_threshold = req_f32(k, v)?,
+            "veto_ttl_secs" => cfg.veto_ttl_secs = req_u64(k, v)?,
+            "pending_trace_ttl_secs" => cfg.pending_trace_ttl_secs = req_u64(k, v)?,
+            "max_hot_entities" => cfg.max_hot_entities = req_u64(k, v)? as usize,
+            "max_pending_traces" => cfg.max_pending_traces = req_u64(k, v)? as usize,
+            "global_timescale" => cfg.global_timescale = req_f32(k, v)?,
+            "max_ope_samples" => cfg.max_ope_samples = req_u64(k, v)? as usize,
+            "min_ope_samples" => cfg.min_ope_samples = req_u64(k, v)? as usize,
+            "min_ope_ess" => cfg.min_ope_ess = req_f32(k, v)?,
+            "lock_timeout_ms" => cfg.lock_timeout_ms = req_u64(k, v)?,
+            "wal_checkpoint_interval" => cfg.wal_checkpoint_interval = req_u64(k, v)? as usize,
+            "wal_sync_every" => cfg.wal_sync_every = req_u64(k, v)? as usize,
+            "disable_hierarchy" => cfg.disable_hierarchy = req_bool(k, v)?,
+            "disable_cross_features" => cfg.disable_cross_features = req_bool(k, v)?,
+            other => {
+                return Err(cfg_field_err("unknown config field '", other, "'"));
+            }
+        }
     }
     cfg.validate()?;
     Ok(cfg)
@@ -88,12 +127,8 @@ pub fn decide_from_value(engine: &mut Engine, val: &JsonValue) -> Result<Decisio
                 if let Some(arr) = ctx_val.get("state_vec").and_then(JsonValue::as_array) {
                     state_vec = Some(parse_f32_array(arr)?);
                 }
-                if let Some(obj) = ctx_val.get("scalars").and_then(JsonValue::as_object) {
-                    for (k, v) in obj {
-                        if let Some(num) = v.as_f64() {
-                            scalar_owned.push((k.clone(), num as f32));
-                        }
-                    }
+                if let Some(sc_val) = ctx_val.get("scalars") {
+                    parse_scalars_value(sc_val, &mut scalar_owned)?;
                 }
             }
             JsonValue::Null => {}
@@ -116,13 +151,9 @@ pub fn decide_from_value(engine: &mut Engine, val: &JsonValue) -> Result<Decisio
         state_vec = Some(parse_f32_array(arr)?);
     }
     if scalar_owned.is_empty()
-        && let Some(obj) = val.get("scalars").and_then(JsonValue::as_object)
+        && let Some(sc_val) = val.get("scalars")
     {
-        for (k, v) in obj {
-            if let Some(num) = v.as_f64() {
-                scalar_owned.push((k.clone(), num as f32));
-            }
-        }
+        parse_scalars_value(sc_val, &mut scalar_owned)?;
     }
 
     let cands_arr = val
@@ -330,6 +361,10 @@ pub fn stats_to_value(st: &EngineStats) -> JsonValue {
             "pending_traces".into(),
             JsonValue::Number(st.pending_traces as f64),
         ),
+        (
+            "evicted_pending_traces".into(),
+            JsonValue::Number(st.evicted_pending_traces as f64),
+        ),
         ("ope_samples".into(), JsonValue::Number(st.ope_samples as f64)),
         (
             "global_updates".into(),
@@ -363,4 +398,47 @@ fn parse_f32_array(arr: &[JsonValue]) -> Result<Vec<f32>> {
         out.push(n as f32);
     }
     Ok(out)
+}
+
+fn parse_scalars_value(val: &JsonValue, out: &mut Vec<(String, f32)>) -> Result<()> {
+    match val {
+        JsonValue::Null => Ok(()),
+        JsonValue::Object(entries) => {
+            for (k, v) in entries {
+                let Some(num) = v.as_f64() else {
+                    let mut msg = String::from("scalar '");
+                    msg.push_str(k);
+                    msg.push_str("' value must be a number");
+                    return Err(BasalError::InvalidInput(msg));
+                };
+                out.push((k.clone(), num as f32));
+            }
+            Ok(())
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                let pair = item.as_array().ok_or_else(|| {
+                    BasalError::InvalidInput(
+                        "scalars array entries must be [name, number] pairs".into(),
+                    )
+                })?;
+                if pair.len() != 2 {
+                    return Err(BasalError::InvalidInput(
+                        "scalars array entries must have length 2".into(),
+                    ));
+                }
+                let k = pair[0].as_str().ok_or_else(|| {
+                    BasalError::InvalidInput("scalar pair key must be a string".into())
+                })?;
+                let num = pair[1].as_f64().ok_or_else(|| {
+                    BasalError::InvalidInput("scalar pair value must be a number".into())
+                })?;
+                out.push((k.to_string(), num as f32));
+            }
+            Ok(())
+        }
+        _ => Err(BasalError::InvalidInput(
+            "field 'scalars' must be an object or array of [key, value] pairs".into(),
+        )),
+    }
 }

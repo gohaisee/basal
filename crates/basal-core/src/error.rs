@@ -10,7 +10,7 @@ pub enum BasalError {
         requested: u32,
     },
     /// Invalid configuration parameter supplied by the caller.
-    InvalidConfig(&'static str),
+    InvalidConfig(String),
     /// Invalid input argument (e.g. empty candidates, out-of-range proposed index, oversized payload).
     InvalidInput(String),
     /// Corrupted snapshot or checksum failure.

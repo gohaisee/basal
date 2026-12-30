@@ -31,7 +31,7 @@ const BSNP_MAGIC: &[u8; 4] = b"BSNP";
 #[cfg(not(target_arch = "wasm32"))]
 const BWAL_MAGIC: &[u8; 4] = b"BWAL";
 #[cfg(not(target_arch = "wasm32"))]
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// BWAL header size: magic(4) + version(4) + d_model(4) + rank_r(4) + checkpoint_gen(8) = 24 bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub const BWAL_HEADER_LEN: u64 = 24;
@@ -322,8 +322,8 @@ fn push_f32(out: &mut Vec<u8>, v: f32) {
     out.extend_from_slice(&clean.to_bits().to_le_bytes());
 }
 
-/// Atomically writes `data` to `path` via sibling temp file -> `sync_all` -> `rename`.
-fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
+/// Atomically writes `data` to `path` via sibling temp file -> sync -> `rename`.
+fn atomic_write_file_opts(path: &Path, data: &[u8], full_sync: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -341,10 +341,18 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
             .truncate(true)
             .open(&tmp_path)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        if full_sync {
+            f.sync_all()?;
+        } else {
+            f.sync_data()?;
+        }
     }
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_file_opts(path, data, true)
 }
 
 fn finalize_bsnp(mut buf: Vec<u8>) -> Vec<u8> {
@@ -427,6 +435,11 @@ pub fn write_global_snapshot(
     push_u64(&mut out, snap.checkpoint_gen);
     push_u64(&mut out, snap.next_trace_id);
     push_u64(&mut out, snap.prior.updates);
+    push_u32(&mut out, snap.prior.observed_entities);
+    push_f32(&mut out, snap.prior.err_ema);
+    push_f32(&mut out, snap.prior.cusum);
+    push_u32(&mut out, snap.prior.drift_steps_remaining);
+    push_u32(&mut out, snap.prior.drift_epoch);
     for &x in &snap.prior.theta {
         push_f32(&mut out, x);
     }
@@ -469,9 +482,19 @@ pub fn read_global_snapshot(paths: &StoragePaths, cfg: &EngineConfig) -> Result<
     let checkpoint_gen = r.read_u64()?;
     let next_trace_id = r.read_u64()?;
     let updates = r.read_u64()?;
+    let observed_entities = r.read_u32()?;
+    let err_ema = r.read_f32()?;
+    let cusum = r.read_f32()?;
+    let drift_steps_remaining = r.read_u32()?;
+    let drift_epoch = r.read_u32()?;
 
     let mut prior = GlobalPrior::new(cfg.d_model, cfg.rank_r, cfg.lambda_prior_global);
     prior.updates = updates;
+    prior.observed_entities = observed_entities;
+    prior.err_ema = err_ema;
+    prior.cusum = cusum;
+    prior.drift_steps_remaining = drift_steps_remaining;
+    prior.drift_epoch = drift_epoch;
     for x in &mut prior.theta {
         *x = r.read_f32()?;
     }
@@ -514,13 +537,46 @@ pub fn read_global_snapshot(paths: &StoragePaths, cfg: &EngineConfig) -> Result<
     }))
 }
 
-/// Fast read of `checkpoint_gen` without loading full prior.
+/// Fast read of `checkpoint_gen` reading only the 28-byte header of `global.bsnp`.
 pub fn read_global_checkpoint_gen(paths: &StoragePaths, cfg: &EngineConfig) -> Result<u64> {
-    if !paths.global_bsnp.exists() {
-        return Ok(0);
+    let mut f = match File::open(&paths.global_bsnp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(BasalError::Io(e)),
+    };
+    let mut hdr = [0_u8; 28];
+    if f.read_exact(&mut hdr).is_err() {
+        return Err(BasalError::CorruptedData("BSNP file too short".into()));
     }
-    let bytes = fs::read(&paths.global_bsnp)?;
-    let mut r = verify_and_read_bsnp_header(&bytes, cfg)?;
+    let mut r = BinReader::new(&hdr);
+    if r.take(4)? != BSNP_MAGIC {
+        return Err(BasalError::CorruptedData("invalid BSNP magic".into()));
+    }
+    let ver = r.read_u32()?;
+    if ver != FORMAT_VERSION {
+        return Err(BasalError::ConfigMismatch {
+            field: "format_version",
+            stored: ver,
+            requested: FORMAT_VERSION,
+        });
+    }
+    let stored_d = r.read_u32()?;
+    if stored_d != cfg.d_model as u32 {
+        return Err(BasalError::ConfigMismatch {
+            field: "d_model",
+            stored: stored_d,
+            requested: cfg.d_model as u32,
+        });
+    }
+    let stored_r = r.read_u32()?;
+    if stored_r != cfg.rank_r as u32 {
+        return Err(BasalError::ConfigMismatch {
+            field: "rank_r",
+            stored: stored_r,
+            requested: cfg.rank_r as u32,
+        });
+    }
+    let _flags = r.read_u32()?;
     r.read_u64()
 }
 
@@ -540,6 +596,7 @@ fn encode_entity(e: &EntityState, out: &mut Vec<u8>) {
     push_f32(out, e.recent_q_ema);
     out.push(e.trace_head);
     out.push(e.veto_head);
+    push_u16(out, e.seen_drift_epoch);
     for &p in e.params.as_ref() {
         push_f32(out, p);
     }
@@ -580,6 +637,7 @@ fn decode_entity(r: &mut BinReader<'_>, cfg: &EngineConfig) -> Result<EntityStat
     e.recent_q_ema = r.read_f32()?;
     e.trace_head = r.read_u8()?;
     e.veto_head = r.read_u8()?;
+    e.seen_drift_epoch = r.read_u16()?;
     for p in e.params.as_mut() {
         *p = r.read_f32()?;
     }
@@ -650,7 +708,7 @@ pub fn write_shard(
         encode_entity(e, &mut out);
     }
     let finalized = finalize_bsnp(out);
-    atomic_write_file(&paths.shard_path(shard_id), &finalized)
+    atomic_write_file_opts(&paths.shard_path(shard_id), &finalized, false)
 }
 
 // ============================================================================
@@ -897,8 +955,14 @@ pub fn reset_wal(paths: &StoragePaths, cfg: &EngineConfig, new_gen: u64) -> Resu
     atomic_write_file(&paths.journal_bwal, &hdr)
 }
 
-/// Appends one checksummed record to `journal.bwal` and returns the new end offset.
-pub fn append_wal_record(paths: &StoragePaths, record: &WalRecord) -> Result<u64> {
+/// Appends one checksummed record to `journal.bwal` using a reusable file handle and returns
+/// the new end offset.
+pub fn append_wal_record_cached(
+    paths: &StoragePaths,
+    cached_file: &mut Option<File>,
+    record: &WalRecord,
+    sync_data: bool,
+) -> Result<u64> {
     let (rec_type, payload) = encode_wal_payload(record);
     let mut frame = Vec::with_capacity(1 + 4 + payload.len() + 4 + 8);
     frame.push(rec_type);
@@ -909,31 +973,49 @@ pub fn append_wal_record(paths: &StoragePaths, record: &WalRecord) -> Result<u64
     push_u32(&mut frame, crc);
     push_u64(&mut frame, fnv);
 
-    let mut f = OpenOptions::new()
-        .append(true)
-        .open(&paths.journal_bwal)?;
-    f.write_all(&frame)?;
-    let end_pos = f.seek(SeekFrom::End(0))?;
-    Ok(end_pos)
+    if cached_file.is_none() {
+        let f = OpenOptions::new()
+            .append(true)
+            .open(&paths.journal_bwal)?;
+        *cached_file = Some(f);
+    }
+    if let Some(f) = cached_file.as_mut() {
+        f.write_all(&frame)?;
+        if sync_data {
+            f.sync_data()?;
+        }
+        let end_pos = f.seek(SeekFrom::End(0))?;
+        Ok(end_pos)
+    } else {
+        Err(BasalError::CorruptedData("WAL handle unavailable".into()))
+    }
 }
 
 /// Reads all valid WAL records starting at `from_offset`.
+/// Fast-paths when `file_len == from_offset` without reading the WAL body, and reads only the
+/// incremental tail when `file_len > from_offset`.
 /// If the tail is truncated or fails checksum (e.g. after `SIGKILL`), stops cleanly at
-/// `last_valid_offset` and truncates the broken tail safely.
+/// `last_valid_offset` and truncates the broken tail safely when `truncate_corrupt_tail` is true.
 pub fn replay_wal_from(
     paths: &StoragePaths,
     cfg: &EngineConfig,
     from_offset: u64,
     truncate_corrupt_tail: bool,
 ) -> Result<(u64, u64, Vec<WalRecord>)> {
-    if !paths.journal_bwal.exists() {
-        return Ok((0, BWAL_HEADER_LEN, Vec::new()));
-    }
-    let bytes = fs::read(&paths.journal_bwal)?;
-    if bytes.len() < BWAL_HEADER_LEN as usize {
+    let mut f = match File::open(&paths.journal_bwal) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((0, BWAL_HEADER_LEN, Vec::new()));
+        }
+        Err(e) => return Err(BasalError::Io(e)),
+    };
+    let file_len = f.metadata()?.len();
+    if file_len < BWAL_HEADER_LEN {
         return Err(BasalError::CorruptedData("truncated BWAL header".into()));
     }
-    let mut hdr_r = BinReader::new(&bytes[..BWAL_HEADER_LEN as usize]);
+    let mut hdr = [0_u8; BWAL_HEADER_LEN as usize];
+    f.read_exact(&mut hdr)?;
+    let mut hdr_r = BinReader::new(&hdr);
     if hdr_r.take(4)? != BWAL_MAGIC {
         return Err(BasalError::CorruptedData("invalid BWAL magic".into()));
     }
@@ -963,31 +1045,41 @@ pub fn replay_wal_from(
     }
     let wal_gen = hdr_r.read_u64()?;
 
-    let mut offset = (from_offset.max(BWAL_HEADER_LEN)) as usize;
+    let start_off = from_offset.max(BWAL_HEADER_LEN);
+    if file_len <= start_off {
+        return Ok((wal_gen, file_len.max(BWAL_HEADER_LEN), Vec::new()));
+    }
+
+    let tail_len = (file_len - start_off) as usize;
+    let mut bytes = vec![0_u8; tail_len];
+    f.seek(SeekFrom::Start(start_off))?;
+    f.read_exact(&mut bytes)?;
+
+    let mut rel = 0_usize;
     let mut records = Vec::new();
     let mut had_corrupt_tail = false;
 
-    while offset < bytes.len() {
+    while rel < bytes.len() {
         // Need at least 5 bytes (type + len) + 12 bytes checksum.
-        if offset + 17 > bytes.len() {
+        if rel + 17 > bytes.len() {
             had_corrupt_tail = true;
             break;
         }
-        let rec_type = bytes[offset];
+        let rec_type = bytes[rel];
         let payload_len = u32::from_le_bytes([
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-            bytes[offset + 4],
+            bytes[rel + 1],
+            bytes[rel + 2],
+            bytes[rel + 3],
+            bytes[rel + 4],
         ]) as usize;
-        let frame_body_end = match offset.checked_add(5).and_then(|v| v.checked_add(payload_len)) {
+        let frame_body_end = match rel.checked_add(5).and_then(|v| v.checked_add(payload_len)) {
             Some(end) if end + 12 <= bytes.len() => end,
             _ => {
                 had_corrupt_tail = true;
                 break;
             }
         };
-        let frame_body = &bytes[offset..frame_body_end];
+        let frame_body = &bytes[rel..frame_body_end];
         let stored_crc = u32::from_le_bytes([
             bytes[frame_body_end],
             bytes[frame_body_end + 1],
@@ -1009,11 +1101,11 @@ pub fn replay_wal_from(
             break;
         }
 
-        let payload = &bytes[(offset + 5)..frame_body_end];
+        let payload = &bytes[(rel + 5)..frame_body_end];
         match decode_wal_payload(rec_type, payload, cfg.d_model) {
             Ok(rec) => {
                 records.push(rec);
-                offset = frame_body_end + 12;
+                rel = frame_body_end + 12;
             }
             Err(_) => {
                 had_corrupt_tail = true;
@@ -1022,13 +1114,14 @@ pub fn replay_wal_from(
         }
     }
 
+    let valid_end = start_off + rel as u64;
     if had_corrupt_tail && truncate_corrupt_tail {
-        let f = OpenOptions::new().write(true).open(&paths.journal_bwal)?;
-        f.set_len(offset as u64)?;
-        f.sync_all()?;
+        let wf = OpenOptions::new().write(true).open(&paths.journal_bwal)?;
+        wf.set_len(valid_end)?;
+        wf.sync_all()?;
     }
 
-    Ok((wal_gen, offset as u64, records))
+    Ok((wal_gen, valid_end, records))
 }
 
 fn encode_wal_payload(record: &WalRecord) -> (u8, Vec<u8>) {
@@ -1085,7 +1178,7 @@ fn decode_wal_payload(rec_type: u8, payload: &[u8], expected_d: usize) -> Result
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use disk::{
-    append_wal_record, init_or_verify_wal, read_global_checkpoint_gen, read_global_snapshot,
+    append_wal_record_cached, init_or_verify_wal, read_global_checkpoint_gen, read_global_snapshot,
     read_ope_snapshot, read_pending_snapshot, read_shard, replay_wal_from, reset_wal,
     write_global_snapshot, write_ope_snapshot, write_pending_snapshot, write_shard,
 };

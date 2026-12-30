@@ -62,6 +62,8 @@ pub struct EntityState {
     pub dirty: bool,
     pub d_model: u8,
     pub rank_r: u8,
+    /// Last population `drift_epoch` applied to this entity (fits in existing struct padding -> 0 extra bytes!).
+    pub seen_drift_epoch: u16,
     /// Packed `[delta_theta, diag_d, low_rank_u]` (1,536 B heap for D=64, r=4).
     pub params: Box<[f32]>,
     /// Packed quantized eligibility vectors `[8 * d_model]` (512 B heap for D=64).
@@ -94,6 +96,7 @@ impl EntityState {
             dirty: false,
             d_model: d_model as u8,
             rank_r: rank_r as u8,
+            seen_drift_epoch: 0,
             params,
             trace_phis,
             trace_meta: [EligibilityTraceMeta::default(); ELIGIBILITY_RING_LEN],
@@ -195,7 +198,8 @@ impl EntityState {
     }
 }
 
-/// Slow global prior shared across all entities in the engine namespace.
+/// Slow global prior shared across all entities in the engine namespace,
+/// including a compact Population Page-Hinkley / CUSUM drift detector (~16 bytes).
 #[derive(Debug, Clone)]
 pub struct GlobalPrior {
     pub d_model: usize,
@@ -204,6 +208,16 @@ pub struct GlobalPrior {
     pub diag_d: Vec<f32>,
     pub low_rank_u: Vec<f32>,
     pub updates: u64,
+    /// Persisted count of distinct entities observed (independent of hot RAM arena size).
+    pub observed_entities: u32,
+    /// Running baseline EMA of global absolute prediction error `|reward - q_global|`.
+    pub err_ema: f32,
+    /// One-sided Page-Hinkley / CUSUM accumulator for population-wide drift detection.
+    pub cusum: f32,
+    /// Remaining accelerated-forgetting steps after a population drift alarm fires.
+    pub drift_steps_remaining: u32,
+    /// Monotonic counter incremented each time population CUSUM detects a regime shift.
+    pub drift_epoch: u32,
 }
 
 impl GlobalPrior {
@@ -215,6 +229,11 @@ impl GlobalPrior {
             diag_d: vec![lambda_prior; d_model],
             low_rank_u: vec![0.0_f32; rank_r * d_model],
             updates: 0,
+            observed_entities: 0,
+            err_ema: 0.0,
+            cusum: 0.0,
+            drift_steps_remaining: 0,
+            drift_epoch: 0,
         }
     }
 }
@@ -414,12 +433,21 @@ pub fn dplr_fd_update(
     // Step 4: deterministic cyclic Jacobi eigendecomposition of symmetric PSD Gram matrix.
     let (eigvals, eigvecs) = jacobi_symmetric_eigen(&gram, m);
 
-    // Sort eigenpairs descending by eigenvalue.
+    // Sort eigenpairs descending by eigenvalue (`m <= 9`, compact insertion sort avoids heavy sort codegen).
     let mut order = [0_usize; MAX_RANK_R + 1];
     for (i, slot) in order.iter_mut().take(m).enumerate() {
         *slot = i;
     }
-    order[..m].sort_by(|&a, &b| eigvals[b].total_cmp(&eigvals[a]));
+    for i in 1..m {
+        let key = order[i];
+        let key_val = eigvals[key];
+        let mut j = i;
+        while j > 0 && eigvals[order[j - 1]] < key_val {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key;
+    }
 
     let delta = eigvals[order[rank_r]].max(0.0);
 

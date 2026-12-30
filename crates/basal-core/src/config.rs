@@ -65,6 +65,10 @@ pub struct EngineConfig {
     pub pending_trace_ttl_secs: u64,
     /// Maximum number of hot entities retained in RAM before LRU cold-shard eviction.
     pub max_hot_entities: usize,
+    /// Hard cap on in-memory pending traces waiting for delayed outcomes (default `65_536`, min `64`).
+    pub max_pending_traces: usize,
+    /// Optional explicit population timescale for global prior forgetting (`0.0` = auto from observed entities).
+    pub global_timescale: f32,
     /// Maximum number of logged OPE samples kept in the sliding ring buffer.
     pub max_ope_samples: usize,
     /// Minimum logged samples required before `audit_ope` reports `Valid`.
@@ -75,6 +79,8 @@ pub struct EngineConfig {
     pub lock_timeout_ms: u64,
     /// Number of WAL records between automatic checkpoints (0 disables auto-checkpoint).
     pub wal_checkpoint_interval: usize,
+    /// Optional periodic WAL `sync_data` interval in appends (`0` = sync on checkpoint/`flush()` only).
+    pub wal_sync_every: usize,
     /// Disable global hierarchy (`theta_global` frozen at zero) for ablation testing.
     pub disable_hierarchy: bool,
     /// Disable `state x action` cross-interaction (linear `[s; a]` concatenation) for ablation testing.
@@ -83,6 +89,14 @@ pub struct EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
+        Self::balanced()
+    }
+}
+
+impl EngineConfig {
+    /// Balanced default preset: actively and safely steers on multi-tenant server workloads
+    /// and agent loops without pessimism starvation.
+    pub fn balanced() -> Self {
         Self {
             d_model: 64,
             rank_r: 4,
@@ -91,7 +105,7 @@ impl Default for EngineConfig {
             lambda_prior_entity: 1.5,
             lambda_prior_global: 1.5,
             lambda_min: 0.25,
-            tau_het_sq: 0.12,
+            tau_het_sq: 0.06,
             eta_entity: 1.0,
             eta_global: 0.85,
             shrink_mu: 0.012,
@@ -102,79 +116,155 @@ impl Default for EngineConfig {
             delta_max: 2.0,
             gamma: 0.95,
             td_lambda: 0.85,
-            z_alpha: 1.35,
-            alpha_lcb: 1.0,
+            z_alpha: 0.45,
+            alpha_lcb: 0.40,
             alpha_ucb: 1.0,
-            min_advantage_margin: 0.04,
-            epsilon_explore: 0.04,
+            min_advantage_margin: 0.02,
+            epsilon_explore: 0.06,
             catastrophic_threshold: -2.0,
             veto_similarity_threshold: 0.70,
             veto_ttl_secs: 6 * 3600,
             pending_trace_ttl_secs: 72 * 3600,
             max_hot_entities: 100_000,
+            max_pending_traces: 65_536,
+            global_timescale: 0.0,
             max_ope_samples: 25_000,
             min_ope_samples: 30,
             min_ope_ess: 20.0,
             lock_timeout_ms: 200,
             wal_checkpoint_interval: 2_000,
+            wal_sync_every: 0,
             disable_hierarchy: false,
             disable_cross_features: false,
         }
     }
-}
 
-impl EngineConfig {
+    /// High-responsiveness server routing preset for dynamic model/strategy personalization.
+    pub fn router() -> Self {
+        Self {
+            beta: 0.98,
+            beta_drift: 0.60,
+            tau_het_sq: 0.03,
+            z_alpha: 0.25,
+            alpha_lcb: 0.30,
+            min_advantage_margin: 0.01,
+            epsilon_explore: 0.06,
+            ..Self::balanced()
+        }
+    }
+
+    /// Ultra-conservative safety-guard preset: intervenes only on precedent veto or strong
+    /// statistical confidence.
+    pub fn guard() -> Self {
+        Self {
+            beta: 0.995,
+            beta_drift: 0.84,
+            tau_het_sq: 0.12,
+            z_alpha: 1.25,
+            alpha_lcb: 0.85,
+            min_advantage_margin: 0.04,
+            epsilon_explore: 0.04,
+            ..Self::balanced()
+        }
+    }
+
+    /// Constructs a preset configuration by name (`"balanced"`, `"router"`, or `"guard"`).
+    pub fn from_preset(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "balanced" | "default" => Ok(Self::balanced()),
+            "router" => Ok(Self::router()),
+            "guard" => Ok(Self::guard()),
+            other => {
+                let mut msg = String::from("unknown preset '");
+                msg.push_str(other);
+                msg.push_str("' (expected balanced, router, or guard)");
+                Err(BasalError::InvalidConfig(msg))
+            }
+        }
+    }
+
     /// Validates all numeric invariants before constructing an `Engine`.
     pub fn validate(&self) -> Result<()> {
+        #[inline(never)]
+        fn bad(msg: &str) -> BasalError {
+            BasalError::InvalidConfig(String::from(msg))
+        }
         if !matches!(self.d_model, 32 | 64 | 128) {
-            return Err(BasalError::InvalidConfig(
-                "d_model must be one of 32, 64, or 128",
-            ));
+            return Err(bad("d_model must be one of 32, 64, or 128"));
         }
         if !matches!(self.rank_r, 2 | 4 | 8) {
-            return Err(BasalError::InvalidConfig("rank_r must be one of 2, 4, or 8"));
+            return Err(bad("rank_r must be one of 2, 4, or 8"));
         }
         if !(0.90..=1.0).contains(&self.beta) || !self.beta.is_finite() {
-            return Err(BasalError::InvalidConfig("beta must be in [0.90, 1.0]"));
+            return Err(bad("beta must be in [0.90, 1.0]"));
         }
         if !(0.50..=1.0).contains(&self.beta_drift) || !self.beta_drift.is_finite() {
-            return Err(BasalError::InvalidConfig(
-                "beta_drift must be in [0.50, 1.0]",
-            ));
+            return Err(bad("beta_drift must be in [0.50, 1.0]"));
         }
         if self.lambda_min <= 0.0 || !self.lambda_min.is_finite() {
-            return Err(BasalError::InvalidConfig("lambda_min must be > 0"));
+            return Err(bad("lambda_min must be > 0"));
         }
         if self.tau_het_sq <= 0.0 || !self.tau_het_sq.is_finite() {
-            return Err(BasalError::InvalidConfig("tau_het_sq must be > 0"));
+            return Err(bad("tau_het_sq must be > 0"));
         }
         if self.lambda_prior_entity < self.lambda_min || self.lambda_prior_global < self.lambda_min {
-            return Err(BasalError::InvalidConfig(
-                "lambda_prior must be >= lambda_min",
-            ));
+            return Err(bad("lambda_prior must be >= lambda_min"));
         }
         if self.reward_min >= self.reward_max
             || !self.reward_min.is_finite()
             || !self.reward_max.is_finite()
         {
-            return Err(BasalError::InvalidConfig("reward_min must be < reward_max"));
+            return Err(bad("reward_min must be < reward_max"));
         }
         if !(0.0..=1.0).contains(&self.epsilon_explore) || !self.epsilon_explore.is_finite() {
-            return Err(BasalError::InvalidConfig(
-                "epsilon_explore must be in [0.0, 1.0]",
-            ));
+            return Err(bad("epsilon_explore must be in [0.0, 1.0]"));
         }
         if !(0.0..1.0).contains(&self.gamma) || !self.gamma.is_finite() {
-            return Err(BasalError::InvalidConfig("gamma must be in [0.0, 1.0)"));
+            return Err(bad("gamma must be in [0.0, 1.0)"));
         }
         if !(0.0..=1.0).contains(&self.td_lambda) || !self.td_lambda.is_finite() {
-            return Err(BasalError::InvalidConfig("td_lambda must be in [0.0, 1.0]"));
+            return Err(bad("td_lambda must be in [0.0, 1.0]"));
         }
         if self.max_hot_entities == 0 {
-            return Err(BasalError::InvalidConfig("max_hot_entities must be >= 1"));
+            return Err(bad("max_hot_entities must be >= 1"));
+        }
+        if self.max_pending_traces < 64 {
+            return Err(bad("max_pending_traces must be >= 64"));
+        }
+        if self.global_timescale < 0.0 || !self.global_timescale.is_finite() {
+            return Err(bad("global_timescale must be >= 0"));
         }
         if self.z_alpha < 0.0 || !self.z_alpha.is_finite() {
-            return Err(BasalError::InvalidConfig("z_alpha must be >= 0"));
+            return Err(bad("z_alpha must be >= 0"));
+        }
+        if self.alpha_lcb < 0.0 || !self.alpha_lcb.is_finite() {
+            return Err(bad("alpha_lcb must be >= 0"));
+        }
+        if self.alpha_ucb < 0.0 || !self.alpha_ucb.is_finite() {
+            return Err(bad("alpha_ucb must be >= 0"));
+        }
+        if self.delta_max <= 0.0 || !self.delta_max.is_finite() {
+            return Err(bad("delta_max must be > 0"));
+        }
+        if self.eta_entity <= 0.0 || !self.eta_entity.is_finite() {
+            return Err(bad("eta_entity must be > 0"));
+        }
+        if self.eta_global < 0.0 || !self.eta_global.is_finite() {
+            return Err(bad("eta_global must be >= 0"));
+        }
+        if self.shrink_mu < 0.0 || !self.shrink_mu.is_finite() {
+            return Err(bad("shrink_mu must be >= 0"));
+        }
+        if self.max_delta_norm <= 0.0 || !self.max_delta_norm.is_finite() {
+            return Err(bad("max_delta_norm must be > 0"));
+        }
+        if self.max_global_norm <= 0.0 || !self.max_global_norm.is_finite() {
+            return Err(bad("max_global_norm must be > 0"));
+        }
+        if !(0.0..=1.0).contains(&self.veto_similarity_threshold)
+            || !self.veto_similarity_threshold.is_finite()
+        {
+            return Err(bad("veto_similarity_threshold must be in [0.0, 1.0]"));
         }
         Ok(())
     }

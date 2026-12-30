@@ -184,10 +184,10 @@ impl OpeStore {
             };
         }
 
-        // Adaptive switch threshold accounting for Boltzmann-UCB positivity floor (`gamma_floor = 0.28`):
-        // preserves exact unbiasedness for nominal exploration weights `K / (0.28 * epsilon)`,
+        // Adaptive switch threshold accounting for Boltzmann-UCB positivity floor (`0.28 * 0.75 = 0.21`)
+        // with baseline audit share: preserves exact unbiasedness for nominal exploration weights,
         // while switching only extreme propensity anomalies to the direct model.
-        let nominal_max_w = f64::from(max_k_safe) / (0.28 * f64::from(min_pos_eps.max(1e-4)));
+        let nominal_max_w = f64::from(max_k_safe) / (0.21 * f64::from(min_pos_eps.max(1e-4)));
         let switch_tau = (nominal_max_w * 2.5).max(100.0);
 
         let mut sum_we = 0.0_f64;

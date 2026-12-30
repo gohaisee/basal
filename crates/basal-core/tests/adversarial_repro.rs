@@ -893,6 +893,8 @@ fn t14_default_config_noisy_binary_rewards_no_false_veto() {
     let mut late_hits = 0_usize;
     let total_steps = 350_usize;
 
+    let mut pulls = [0_usize; 8];
+    let mut last_evals = Vec::new();
     for step in 0..total_steps {
         let dec = eng
             .decide("single_tenant", &ctx, &cands, Some(0), None)
@@ -904,6 +906,10 @@ fn t14_default_config_noisy_binary_rewards_no_false_veto() {
                 "false veto on {} at step {step} with default config",
                 c.action_id
             );
+        }
+        pulls[dec.executed_idx] += 1;
+        if step + 1 == total_steps {
+            last_evals = dec.candidates.clone();
         }
         if step >= 250 && dec.recommended_idx == opt_idx {
             late_hits += 1;
@@ -917,7 +923,7 @@ fn t14_default_config_noisy_binary_rewards_no_false_veto() {
 
     assert!(
         late_hits >= 80,
-        "expected convergence to arm_5 on single entity with 8 arms under 30% noise, got {late_hits}/100"
+        "expected convergence to arm_5 on single entity with 8 arms under 30% noise, got {late_hits}/100; pulls={pulls:?}; evals={last_evals:?}"
     );
 }
 
