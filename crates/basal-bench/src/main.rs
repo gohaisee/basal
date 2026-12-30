@@ -192,7 +192,6 @@ fn run_s1(quick: bool) {
             epsilon_explore: 0.12,
             z_alpha: 0.90,
             alpha_lcb: 0.35,
-            catastrophic_threshold: -2.0,
             ..Default::default()
         }) {
             Ok(e) => e,
@@ -203,7 +202,6 @@ fn run_s1(quick: bool) {
             epsilon_explore: 0.12,
             z_alpha: 0.90,
             alpha_lcb: 0.35,
-            catastrophic_threshold: -2.0,
             disable_hierarchy: true,
             ..Default::default()
         }) {
@@ -215,7 +213,6 @@ fn run_s1(quick: bool) {
             epsilon_explore: 0.12,
             z_alpha: 0.90,
             alpha_lcb: 0.35,
-            catastrophic_threshold: -2.0,
             disable_cross_features: true,
             ..Default::default()
         }) {
@@ -434,7 +431,6 @@ fn run_s2(quick: bool) {
             beta_drift: 0.78,
             epsilon_explore: 0.08,
             z_alpha: 1.15,
-            catastrophic_threshold: -2.0,
             ..Default::default()
         }) {
             Ok(e) => e,
@@ -444,7 +440,6 @@ fn run_s2(quick: bool) {
             beta: 1.0,
             epsilon_explore: 0.08,
             z_alpha: 1.15,
-            catastrophic_threshold: -2.0,
             ..Default::default()
         }) {
             Ok(e) => e,
@@ -739,8 +734,9 @@ fn run_s4(quick: bool) {
         // 1. Repo trap episodes + period-2 thrashing + post-fix rehabilitation.
         for ep in 0..n_trap_episodes {
             let repo = format!("repo_s4_{seed}_{ep}");
+            let trap_text = format!("repo:{repo} edited api.proto running test without go generate");
             let trap_ctx = ContextInput {
-                text: Some("edited api.proto running test without go generate"),
+                text: Some(&trap_text),
                 ..Default::default()
             };
             let cands = [
@@ -755,12 +751,13 @@ fn run_s4(quick: bool) {
             ];
             // Initial catastrophic failure.
             if let Ok(d0) = eng.decide(&repo, &trap_ctx, &cands, Some(0), None) {
+                let fail = d0.executed_action_id == "go_test";
                 let _ = eng.outcome(OutcomeInput {
                     trace_id: d0.trace_id,
-                    reward: -1.0,
+                    reward: if fail { -1.0 } else { 1.0 },
                     terminal: true,
-                    catastrophic: true,
-                    error_sig: 101,
+                    catastrophic: fail,
+                    error_sig: if fail { 101 } else { 0 },
                     now_unix_s: None,
                 });
             }
@@ -840,7 +837,7 @@ fn run_s4(quick: bool) {
 
 fn run_s5(quick: bool) {
     let mc_runs = if quick { 10_usize } else { 50_usize };
-    let n_per_run = if quick { 800_usize } else { 1_500_usize };
+    let n_per_run = if quick { 1_000_usize } else { 2_200_usize };
     let cands = [
         ActionCandidate {
             action_id: "baseline_a",
@@ -869,9 +866,9 @@ fn run_s5(quick: bool) {
     for run in 0..mc_runs {
         let mut rng = SplitMix64::new(0x5500_u64 + (run as u64) * 7919);
 
-        // 1. Positive exploration run (epsilon = 0.06).
+        // 1. Positive exploration run (epsilon = 0.08 with Boltzmann-UCB positivity floor).
         let mut eng = match Engine::in_memory(EngineConfig {
-            epsilon_explore: 0.06,
+            epsilon_explore: 0.08,
             z_alpha: 1.25,
             ..Default::default()
         }) {
@@ -928,9 +925,9 @@ fn run_s5(quick: bool) {
     println!("## S5: AuditOPE() Statistical Calibration & Positivity Honesty ({mc_runs} Monte Carlo runs)");
     println!("| Metric                                  | Measured   |");
     println!("|-----------------------------------------|------------|");
-    println!("| Valid OPE Runs (epsilon=0.06)           | {:>4}/{:<5} |", valid_runs, mc_runs);
+    println!("| Valid OPE Runs (epsilon=0.08)           | {:>4}/{:<5} |", valid_runs, mc_runs);
     println!("| Empirical 95% CI Coverage               | {:>9.1}% |", cov_pct);
-    println!("| Mean |Estimated Lift - True Lift|       | {:>10.4} |", abs_err_sum / (valid_runs.max(1) as f64));
+    println!("| Mean Abs Lift Error (MAE)             | {:>10.4} |", abs_err_sum / (valid_runs.max(1) as f64));
     println!("| Mean Effective Sample Size (ESS)        | {:>10.1} |", ess_sum / (valid_runs.max(1) as f64));
     println!("| Honesty at epsilon=0 (InsufficientOvlp) | {:>4}/{:<5} |\n", zero_eps_honest, mc_runs);
 }

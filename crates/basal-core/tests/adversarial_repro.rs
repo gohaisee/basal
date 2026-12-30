@@ -804,3 +804,281 @@ fn t12_delayed_outcome_cold_evicted_shard_reloads_and_updates() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn t13_ope_survives_checkpoint_flush_and_reopen() {
+    let dir = temp_dir("ope_persist");
+    let cands = [
+        ActionCandidate {
+            action_id: "default_a",
+            action_vec: None,
+        },
+        ActionCandidate {
+            action_id: "better_b",
+            action_vec: None,
+        },
+    ];
+    let ctx = ContextInput {
+        state_vec: Some(&[0.8, -0.4]),
+        ..Default::default()
+    };
+
+    let (before_n, before_lift, before_status) = {
+        let mut eng = Engine::open(
+            &dir,
+            EngineConfig {
+                epsilon_explore: 0.08,
+                wal_checkpoint_interval: 1_000,
+                ..Default::default()
+            },
+        )
+        .expect("open ope_persist");
+        for i in 0..2_500_usize {
+            let d = eng.decide("ope_ent", &ctx, &cands, Some(0), None).expect("decide");
+            let r = if d.executed_idx == 1 { 0.85 } else { -0.35 };
+            let _ = eng
+                .outcome(OutcomeInput::simple(d.trace_id, if i % 10 == 0 { -r } else { r }))
+                .expect("outcome");
+        }
+        eng.flush().expect("flush");
+        let rep = eng.audit_ope();
+        (rep.n_logged, rep.estimated_lift, rep.status)
+    };
+
+    assert_eq!(before_n, 2_500);
+    assert_eq!(before_status, OpeStatus::Valid);
+
+    let reopened = Engine::open(
+        &dir,
+        EngineConfig {
+            epsilon_explore: 0.08,
+            ..Default::default()
+        },
+    )
+    .expect("reopen ope_persist");
+    let after = reopened.audit_ope();
+    assert_eq!(after.n_logged, 2_500, "OPE samples lost across checkpoint/reopen");
+    assert_eq!(after.status, OpeStatus::Valid);
+    assert!(
+        (after.estimated_lift - before_lift).abs() < 1e-5,
+        "OPE lift mismatch after reopen: before={before_lift}, after={}",
+        after.estimated_lift
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t14_default_config_noisy_binary_rewards_no_false_veto() {
+    // Strictly EngineConfig::default() with NO overrides on 30% noisy binary +1/-1 rewards,
+    // 1 entity, 8 candidates -> 0 false vetoes and converges to the true optimum!
+    let mut eng = Engine::in_memory(EngineConfig::default()).expect("default engine");
+    let cands: Vec<ActionCandidate<'_>> = [
+        "arm_0", "arm_1", "arm_2", "arm_3", "arm_4", "arm_5", "arm_6", "arm_7",
+    ]
+    .iter()
+    .map(|&a| ActionCandidate {
+        action_id: a,
+        action_vec: None,
+    })
+    .collect();
+    let ctx = ContextInput {
+        state_vec: Some(&[0.9, -0.3, 0.5]),
+        ..Default::default()
+    };
+
+    let mut rng = 0x1414_2026_u64;
+    let opt_idx = 5_usize;
+    let mut late_hits = 0_usize;
+    let total_steps = 350_usize;
+
+    for step in 0..total_steps {
+        let dec = eng
+            .decide("single_tenant", &ctx, &cands, Some(0), None)
+            .expect("decide");
+        // Zero false vetoes from ordinary noisy -1.0 rewards!
+        for c in &dec.candidates {
+            assert!(
+                !c.is_vetoed,
+                "false veto on {} at step {step} with default config",
+                c.action_id
+            );
+        }
+        if step >= 250 && dec.recommended_idx == opt_idx {
+            late_hits += 1;
+        }
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let noisy = ((rng >> 40) as f32 / 16_777_216.0) < 0.30;
+        let clean = if dec.executed_idx == opt_idx { 1.0_f32 } else { -1.0_f32 };
+        let obs = if noisy { -clean } else { clean };
+        eng.outcome(OutcomeInput::simple(dec.trace_id, obs)).expect("outcome");
+    }
+
+    assert!(
+        late_hits >= 80,
+        "expected convergence to arm_5 on single entity with 8 arms under 30% noise, got {late_hits}/100"
+    );
+}
+
+#[test]
+fn t15_domain_veto_requires_two_positive_confirmations_to_clear() {
+    let mut eng = Engine::in_memory(EngineConfig {
+        epsilon_explore: 0.0,
+        ..Default::default()
+    })
+    .expect("init");
+    let ctx = ContextInput {
+        text: Some("deploy breaking migration v99 without lock timeout"),
+        ..Default::default()
+    };
+    let cands = [ActionCandidate {
+        action_id: "apply_ddl",
+        action_vec: None,
+    }];
+
+    // Two independent entities hit catastrophic failure -> domain veto armed.
+    for ent in ["svc_a", "svc_b"] {
+        let d = eng.decide(ent, &ctx, &cands, Some(0), None).expect("d");
+        eng.outcome(OutcomeInput {
+            trace_id: d.trace_id,
+            reward: -1.0,
+            terminal: true,
+            catastrophic: true,
+            error_sig: 500,
+            now_unix_s: None,
+        })
+        .expect("cat");
+    }
+
+    // Fresh third entity `svc_c` sees the shared domain veto immediately.
+    let d_c1 = eng.decide("svc_c", &ctx, &cands, Some(0), None).expect("c1");
+    assert_eq!(d_c1.mode, DecisionMode::Veto);
+
+    // 1 single positive outcome (from svc_c) must NOT clear the 2-entity domain veto!
+    eng.outcome(OutcomeInput::simple(d_c1.trace_id, 1.0)).expect("pos1");
+    let d_d1 = eng.decide("svc_d", &ctx, &cands, Some(0), None).expect("d1");
+    assert_eq!(
+        d_d1.mode,
+        DecisionMode::Veto,
+        "single positive outcome must not clear a 2-entity domain veto"
+    );
+
+    // Second independent positive confirmation (from svc_d) DOES rehabilitate the domain veto!
+    eng.outcome(OutcomeInput::simple(d_d1.trace_id, 1.0)).expect("pos2");
+    let d_e1 = eng.decide("svc_e", &ctx, &cands, Some(0), None).expect("e1");
+    assert_eq!(
+        d_e1.mode,
+        DecisionMode::Pass,
+        "2 independent positive confirmations must rehabilitate the domain veto"
+    );
+}
+
+#[test]
+fn t16_hierarchical_variance_cold_global_not_underestimated() {
+    let cands = [
+        ActionCandidate {
+            action_id: "act_0",
+            action_vec: None,
+        },
+        ActionCandidate {
+            action_id: "act_1",
+            action_vec: None,
+        },
+    ];
+    let ctx = ContextInput {
+        state_vec: Some(&[0.7, -0.5, 0.2]),
+        ..Default::default()
+    };
+
+    let mut eng_hier = Engine::in_memory(EngineConfig {
+        epsilon_explore: 0.0,
+        disable_hierarchy: false,
+        ..Default::default()
+    })
+    .expect("hier");
+    let mut eng_flat = Engine::in_memory(EngineConfig {
+        epsilon_explore: 0.0,
+        disable_hierarchy: true,
+        ..Default::default()
+    })
+    .expect("flat");
+
+    let d_h = eng_hier
+        .decide("cold_u", &ctx, &cands, Some(0), None)
+        .expect("dh");
+    let d_f = eng_flat
+        .decide("cold_u", &ctx, &cands, Some(0), None)
+        .expect("df");
+
+    assert_eq!(d_h.mode, DecisionMode::Pass, "cold start must never false-steer");
+    assert!(
+        d_h.candidates[0].sigma >= d_f.candidates[0].sigma,
+        "hierarchical cold sigma ({}) must not underestimate single-entity sigma ({})",
+        d_h.candidates[0].sigma,
+        d_f.candidates[0].sigma
+    );
+}
+
+#[test]
+fn t17_parallel_tool_batch_cli_hook_isolation() {
+    let dir = temp_dir("hook_batch_cli");
+    let repo_dir = dir.join("batch-repo");
+    fs::create_dir_all(repo_dir.join(".git")).expect("git");
+    let state_dir = dir.join("state");
+    let bin = find_basal_bin();
+
+    let run_hook = |sub: &str, payload: &str| -> String {
+        let mut child = Command::new(&bin)
+            .args([
+                "hook",
+                sub,
+                "--state-dir",
+                state_dir.to_str().expect("state"),
+                "--format",
+                "claude",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        let out = child.wait_with_output().expect("wait");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let cwd = repo_dir.to_str().expect("cwd");
+    let pre_a = format!(
+        r#"{{"session_id":"s-batch","tool_use_id":"call-A","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+    );
+    let pre_b = format!(
+        r#"{{"session_id":"s-batch","tool_use_id":"call-B","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}}}}"#
+    );
+    let post_a_fail = format!(
+        r#"{{"session_id":"s-batch","tool_use_id":"call-A","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}},"exit_code":1}}"#
+    );
+    let post_b_ok = format!(
+        r#"{{"session_id":"s-batch","tool_use_id":"call-B","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}},"exit_code":0}}"#
+    );
+
+    assert_eq!(run_hook("pre-tool", &pre_a), "{}");
+    assert_eq!(run_hook("pre-tool", &pre_b), "{}");
+    assert_eq!(run_hook("post-tool", &post_a_fail), "{}");
+    assert_eq!(run_hook("post-tool", &post_b_ok), "{}");
+
+    // Innocent tool B passes cleanly; failing tool A gets 1-shot veto!
+    let retry_b = format!(
+        r#"{{"session_id":"s-batch","tool_use_id":"call-B2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}}}}"#
+    );
+    let retry_a = format!(
+        r#"{{"session_id":"s-batch","tool_use_id":"call-A2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+    );
+    assert_eq!(run_hook("pre-tool", &retry_b), "{}");
+    let deny_a = run_hook("pre-tool", &retry_a);
+    assert!(deny_a.contains("deny"), "expected tool A veto, got: {deny_a}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
