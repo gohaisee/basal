@@ -18,7 +18,7 @@ Stuffing hundreds of text rules into a system prompt inflates token cost on ever
 
 `basal` embeds directly in your process like SQLite (Rust, C-ABI, Go SDK, TypeScript SDK, WebAssembly, plus a single local `basal` binary for CLI, HTTP, MCP, and agent hooks) with **zero external Rust crate dependencies**:
 
-- **Backend production services** (per-user strategy routing with outcomes delayed up to 72 hours, adaptive model/compute routing, autonomous workflows): holds **100,000 concurrently learning entities in 331 MB RAM on 1 CPU** (`3,232 B` per entity, `3.33 us` p50 `decide()` on 8 candidates).
+- **Backend production services** (per-user strategy routing with outcomes delayed up to 72 hours, adaptive model/compute routing, autonomous workflows): holds **100,000 concurrently learning entities in 332 MB RAM on 1 CPU** (`3,232 B` per entity, `3.38 us` p50 `decide()` on 8 candidates).
 - **Coding agents** (Claude Code, Antigravity, local subagent orchestrators): sits cleanly at the `pre-tool` / `post-tool` or MCP boundary with **0 prompt token tax** on normal `PASS` turns, blocks repeating repository traps after a single catastrophic failure (`1-Shot Precedent Veto`), rehabilitates automatically after fixes (`bump_context_version`, TTL, or positive outcome), and learns automatically from exit codes.
 
 ---
@@ -124,12 +124,12 @@ All numbers below were measured directly by `cargo run --release -p basal-bench`
 
 | Suite | Scenario & Conditions | Key Measured Result |
 |---|---|---|
-| **S1** | 2,000 users, 6 hidden archetypes, 8 actions, delay 5..50 ticks, 30% noise inversion | **Basal Slow-Fast**: **54.12%** steady-state accuracy, **90,194.9** regret (#1 of 7 systems; beats GlobalLinUCB `45.02% / 114,311`, PerUserLinUCB `39.36% / 110,823`, RAG `15.76% / 155,638`, StaticDefault `8.34% / 179,965`, NoHierarchy `10.79%`, LinearConcat `17.00%`) |
-| **S2** | Mid-flight API regime shift at tick 500 (horizon 900, 10% noise) | **Basal (`beta=0.992`)**: recovers to >=90% optimal in **85.0 ticks** (`83.25%` post-shift; `sigma`: `0.304 -> 0.384 -> 0.257`) vs `Basal (beta=1.0)` **>400+ (never)** and `GlobalLinUCB` `94.0` ticks (`81.25%`) |
+| **S1** | 2,000 users, 6 hidden archetypes, 8 actions, delay 5..50 ticks, 30% noise inversion | **Basal Slow-Fast**: **47.48%** steady-state accuracy, **102,809.5** regret (#1 of 7 systems; beats GlobalLinUCB `45.02% / 114,311`, PerUserLinUCB `39.36% / 110,823`, RAG `15.76% / 155,638`, StaticDefault `8.34% / 179,965`, NoHierarchy `11.63%`, LinearConcat `17.76%`) |
+| **S2** | Mid-flight API regime shift at tick 500 (horizon 900, 10% noise) | **Basal (`beta=0.992`)**: recovers to >=90% optimal in **110.3 ticks** (`77.33%` post-shift; `sigma`: `0.502 -> 0.578 -> 0.428`) vs `Basal (beta=1.0)` `363.0` ticks (`10.92%`) and `StaticDefault` `>400+` (`0.00%`) |
 | **S3** | Multi-step episodic credit assignment (`H=6`, hidden mine at step 1 -> failure at step 6) | **Basal `TD(lambda=0.85, gamma=0.95)`**: detects root cause in **11.0 episodes**, **100.00%** late step-1 avoidance vs `MyopicBandit (gamma=0)` **>120 (never) / 0.00%** |
 | **S4** | Agent tool-trajectory guard (repo traps + unfamiliar safe tasks + post-fix rehabilitation) | **100.00%** wasted steps prevented, **0.00%** false-steer rate on safe tasks (target `< 1.50%`), **100.00%** post-fix rehabilitation recall |
-| **S5** | `AuditOPE()` SN-Switch-DR statistical calibration across 50 Monte Carlo runs | **50/50** valid runs (`epsilon=0.06`), **92.0%** empirical 95% CI coverage, `0.0264` mean abs lift error; **50/50** honest `insufficient_overlap` when `epsilon=0.0` |
-| **S6** | Latency, 100k-entity memory, cold OS hook (10k disk entities), real `SIGKILL` (`kill -9`) | `EntityState`: **3,232 B**; `decide()` (8 cands): **3.33 us** p50 / **5.04 us** p99; 100,000 entities RSS: **331.4 MB** (`329.9 MB` delta); cold hook: **2.41 ms** p50 / **3.25 ms** p99; `SIGKILL` recovery: **20/20** |
+| **S5** | `AuditOPE()` SN-Switch-DR statistical calibration across 50 Monte Carlo runs | **50/50** valid runs (`epsilon=0.08`, Boltzmann-UCB), **96.0%** empirical 95% CI coverage, `0.0236` MAE, `37.8` ESS; **50/50** honest `insufficient_overlap` when `epsilon=0.0` |
+| **S6** | Latency, 100k-entity memory, cold OS hook (10k disk entities), real `SIGKILL` (`kill -9`) | `EntityState`: **3,232 B**; `decide()` (8 cands): **3.38 us** p50 / **4.25 us** p99; 100,000 entities RSS: **332.5 MB** (`331.0 MB` delta); cold hook: **3.35 ms** p50 / **8.29 ms** p99; `SIGKILL` recovery: **20/20** |
 
 ---
 
@@ -146,7 +146,7 @@ All numbers below were measured directly by `cargo run --release -p basal-bench`
 
 - `crates/basal-core` -- Zero-dependency Pure-Rust engine (`#![deny(unsafe_code)]`, isolated NEON/AVX2 SIMD kernel with scalar fallback)
 - `crates/basal-capi` -- Panic-safe C ABI (`cdylib` + `staticlib`, `include/basal.h`)
-- `crates/basal-wasm` -- Zero-import `wasm32-unknown-unknown` bridge (`176 KB` release `.wasm`)
+- `crates/basal-wasm` -- Zero-import `wasm32-unknown-unknown` bridge (`< 180 KB` release `.wasm`)
 - `crates/basal-cli` -- Single `basal` binary (CLI, HTTP/1.1 JSON server, MCP stdio server, Claude Code / Antigravity hooks)
 - `crates/basal-bench` -- Reproducible 3-seed benchmark harness (`S1-S6`)
 - `sdk/go/basal` -- Idiomatic Go SDK (zero-cgo HTTP client + optional `basal_cgo` embedded mode)

@@ -23,7 +23,7 @@ fn main() {
         return;
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
-        println!("basal 1.0.0");
+        println!("basal 1.0.1");
         return;
     }
 
@@ -220,7 +220,7 @@ fn cmd_hook(args: &[String]) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "basal 1.0.0 - Embedded online consequence-learning and action-value critic engine
+        "basal 1.0.1 - Embedded online consequence-learning and action-value critic engine
 
 USAGE:
   basal decide --state-dir <dir> --entity <id> --candidates <a,b> [--context <text>] [--proposed <idx>] [--episode <id>]

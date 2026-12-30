@@ -1,6 +1,6 @@
 {
   "name": "@gohaisee/basal",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "TypeScript SDK (HTTP + zero-import WebAssembly) for basal online consequence-learning engine",
   "type": "module",
   "main": "src/index.ts",

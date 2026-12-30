@@ -4,32 +4,32 @@ version = 4
 
 [[package]]
 name = "basal-bench"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "basal-core",
 ]
 
 [[package]]
 name = "basal-capi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "basal-core",
 ]
 
 [[package]]
 name = "basal-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "basal-core",
 ]
 
 [[package]]
 name = "basal-core"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "basal-wasm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "basal-core",
 ]

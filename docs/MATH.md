@@ -1,6 +1,6 @@
 # Mathematical Specification of `basal-core`
 
-This document states the exact equations implemented in `crates/basal-core`.
+This document states the exact equations implemented in `crates/basal-core` (v1.0.1).
 
 ---
 
@@ -51,7 +51,7 @@ The precision matrix is represented in Diagonal-Plus-Low-Rank (DPLR) form:
 A = diag(d) + U^T U   (strictly positive definite for all d_i >= lambda_min > 0)
 ```
 
-### 2.2 Woodbury Solve and Exact Pairwise Difference Variance
+### 2.2 Woodbury Solve and Exact Hierarchical Normal Variance
 
 For any vector `x in R^D`, let `v = diag(d)^{-1} x` and `w = U v in R^r`. Form the `r x r` SPD matrix:
 
@@ -66,11 +66,16 @@ A^{-1} x      = v - diag(d)^{-1} U^T z
 x^T A^{-1} x  = x^T v - w^T z   in (0, ||x||_2^2 / lambda_min]
 ```
 
-Hierarchical posterior variance combines entity variance `var_e(x)` and global prior variance `var_g(x)` with irreducible heterogeneity `tau_het^2 = 0.04` via conjugate normal-normal precision fusion:
+Under the hierarchical normal model `Q_e(x) = (theta_g + delta_e)^T x` with entity deviation prior `delta_e ~ N(0, tau_het^2 I)` (`tau_het_sq` configurable in `EngineConfig`, default `0.12`), the exact posterior variance of the sum is:
 
 ```text
-sigma^2_eff(x) = (var_e(x) * (var_g(x) + tau_het^2)) / (var_e(x) + var_g(x) + tau_het^2)
+sigma^2_eff(x) = var_g(x) + (var_e(x) * tau_het^2 * ||x||_2^2) / (var_e(x) + tau_het^2 * ||x||_2^2)
 ```
+
+(When `disable_hierarchy = true`, `sigma^2_eff(x) = var_e(x)`.) Check all three boundary limits:
+1. **Empty global + empty entity:** `sigma^2_eff(x) >= var_g(x) > 0` and strictly exceeds single-entity variance, never underestimating cold-start uncertainty.
+2. **Trained global (`var_g -> 0`) + brand-new entity:** `sigma^2_eff(x) <= tau_het^2 * ||x||_2^2`, capturing irreducible entity heterogeneity.
+3. **Trained global + trained entity (`var_e -> 0`):** `sigma^2_eff(x) -> 0`.
 
 For candidate comparison between `a*` and `a_prop`, `basal` evaluates the **exact difference variance** on `Delta_phi = phi(s, a*) - phi(s, a_prop)`:
 
@@ -117,30 +122,38 @@ Each entity stores an 8-slot quantized (`i8` + `f32` scale) `EligibilityTrace` r
 
 ## 4. 1-Shot Precedent Veto with Triple Rehabilitation
 
-Each entity holds a 16-slot ring (plus a shared domain pool requiring `>= 2` independent failing entities). Matching uses 128-bit POPCNT ternary cosine similarity:
+Each entity holds a 16-slot ring, plus a shared domain pool requiring `>= 2` independent failing entities. By default (`catastrophic_threshold = -2.0 < reward_min = -1.0`), 1-shot veto arms only on explicit `OutcomeInput { catastrophic: true, .. }` so noisy binary `+1 / -1` rewards never trigger false vetoes; setting `catastrophic_threshold >= reward_min` enables numeric threshold auto-veto.
+
+Matching uses 128-bit POPCNT ternary cosine similarity:
 
 ```text
 tern_sim((p1, n1), (p2, n2)) = (popcnt(p1 & p2) + popcnt(n1 & n2) - popcnt(p1 & n2) - popcnt(n1 & p2))
                                / sqrt(popcnt(p1 | n1) * popcnt(p2 | n2))
 ```
 
-A veto blocks only the matching `(context, action_id)` pair and is automatically rehabilitated when ANY of three conditions occurs:
-1. `bump_context_version(entity_id)` increments `entity.context_version`.
-2. `now_unix_s >= slot.expires_unix_s` (TTL expiry).
-3. A positive `Outcome` (`reward > 0.0`) arrives for that `(context, action_id)`.
+Rehabilitation rules:
+1. **Per-entity veto:** automatically cleared on `bump_context_version(entity_id)`, TTL expiry (`now_unix_s >= expires_unix_s`), or any positive `Outcome` (`reward > 0.0`) on that `(context, action_id)`.
+2. **Shared domain veto:** automatically bypassed for any entity that explicitly ran `bump_context_version` after the veto was armed, expires on TTL, and clears globally only after `>= 2` independent entities record positive outcomes (preventing a single lucky retry from dropping a domain-wide guard).
 
 ---
 
-## 5. Conservative Intervention Rule and Honest SN-Switch-DR OPE
+## 5. Conservative Intervention Rule, Boltzmann-UCB Exploration, and Persistent SN-Switch-DR OPE
 
 Among non-vetoed candidates, select conservative best `a* = argmax_{k not vetoed} LCB_k`:
 - If `a_prop` is vetoed: `Steer` to `a*` (or `Veto` if no safe candidate exists).
 - Otherwise: `Steer` to `a*` iff `Q_hat(a*) - Q_hat(a_prop) > z_alpha * sigma_diff + min_advantage_margin`; else `Pass`.
 
-When `epsilon_explore > 0` and `K_safe >= 2`, deterministic `trace_id`-seeded exploration executes `a_rec` with probability `1 - epsilon` and a uniform safe candidate with probability `epsilon`, logging exact propensity:
+When `epsilon_explore > 0` and `K_safe >= 2`, exploration uses a **Boltzmann-UCB distribution with strict positivity floor** over safe actions `i in Safe` (`u_i = Q_hat_i + 1.25 * sigma_i`, `tau_exp = 0.30`, `gamma_floor = 0.28`):
 
 ```text
-pi_b(a_exec | s) = (1 - epsilon) * I[a_exec == a_rec] + epsilon / K_safe
+q_i = (1 - gamma_floor) * exp((u_i - u_max) / tau_exp) / sum_{j in Safe} exp((u_j - u_max) / tau_exp)
+    + gamma_floor / K_safe
+```
+
+Deterministic `trace_id`-seeded draws execute `a_rec` with probability `1 - epsilon` and sample from `q` with probability `epsilon`, logging the exact analytical behavior propensity:
+
+```text
+pi_b(a_exec | s) = (1 - epsilon) * I[a_exec == a_rec] + epsilon * q_{a_exec} > 0
 ```
 
 `AuditOPE()` evaluates target policy `pi_e` (`recommended`) against `Always-Proposed` baseline `pi_0` via Self-Normalized Switch Doubly Robust (SN-Switch-DR) estimation:
@@ -150,4 +163,4 @@ V_hat(pi) = (1/N) * sum_i q_hat(s_i, pi(s_i))
           + (sum_i w_tilde_i(pi) * (r_i - q_hat(s_i, a_i))) / sum_i w_tilde_i(pi)
 ```
 
-with paired influence-function 95% confidence intervals and bottleneck Effective Sample Size `ESS = min(ESS_e, ESS_0)`. If `epsilon_explore == 0` (no positivity overlap on steered decisions) or `ESS < min_ope_ess`, `AuditOPE()` honestly returns `OpeStatus::InsufficientOverlap`.
+with paired influence-function 95% confidence intervals and bottleneck Effective Sample Size `ESS = min(ESS_e, ESS_0)`. The OPE sample ring persists atomically in `ope.bsnp` across auto-checkpoints, `flush()`, and restarts, and replays any trailing records from `journal.bwal`. If `epsilon_explore == 0` or `ESS < min_ope_ess`, `AuditOPE()` honestly returns `OpeStatus::InsufficientOverlap`.
