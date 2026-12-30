@@ -10,13 +10,14 @@ use crate::error::{BasalError, Result};
 use crate::features::{ActionCandidate, ContextInput, CrossFeatureEncoder};
 use crate::hash::{entity_key_128, fnv1a_64, mix64, shard_for_key, uniform_f32};
 use crate::ope::{OpeReport, OpeSample, OpeStore};
-use crate::simd::{axpy, dot};
+use crate::simd::{axpy, dot, norm_sq};
 use crate::storage::PendingTrace;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::{
     FileLockGuard, GlobalSnapshot, StoragePaths, WalRecord, append_wal_record, init_or_verify_wal,
-    read_global_checkpoint_gen, read_global_snapshot, read_pending_snapshot, read_shard,
-    replay_wal_from, reset_wal, write_global_snapshot, write_pending_snapshot, write_shard,
+    read_global_checkpoint_gen, read_global_snapshot, read_ope_snapshot, read_pending_snapshot,
+    read_shard, replay_wal_from, reset_wal, write_global_snapshot, write_ope_snapshot,
+    write_pending_snapshot, write_shard,
 };
 use crate::veto::{
     DomainVetoPool, entity_is_vetoed, entity_record_veto, entity_rehabilitate_on_success,
@@ -417,6 +418,10 @@ impl Engine {
             self.pending_traces.insert(trace.trace_id, trace);
         }
 
+        // Load checkpointed OPE ring BEFORE replaying uncheckpointed WAL records
+        // so OPE history survives auto-checkpoints, flush(), and process restarts cleanly.
+        self.ope.load_samples(read_ope_snapshot(paths, &self.cfg)?);
+
         let wal_gen = init_or_verify_wal(paths, &self.cfg, self.checkpoint_gen)?;
         let (_, end_off, records) =
             replay_wal_from(paths, &self.cfg, crate::storage::BWAL_HEADER_LEN, true)?;
@@ -693,6 +698,7 @@ impl Engine {
                     encoded.ternary_pos,
                     encoded.ternary_neg,
                     now_s,
+                    ent.last_bump_tick,
                     self.cfg.veto_similarity_threshold,
                 );
                 v_flags.push(ent_veto || dom_veto);
@@ -723,9 +729,16 @@ impl Engine {
                 Some(gc) => gc.quad_form(&self.prior.diag_d, &self.prior.low_rank_u, &phi[..d], d),
                 None => 0.0,
             };
-            let sigma = fuse_hierarchical_var(var_e, var_g, self.cfg.disable_hierarchy)
-                .max(1e-9)
-                .sqrt();
+            let phi_norm_sq = norm_sq(&phi[..d]);
+            let sigma = hierarchical_normal_var(
+                var_e,
+                var_g,
+                phi_norm_sq,
+                self.cfg.tau_het_sq,
+                self.cfg.disable_hierarchy,
+            )
+            .max(1e-9)
+            .sqrt();
             let lcb = q_hat - self.cfg.alpha_lcb * sigma;
             let ucb = q_hat + self.cfg.alpha_ucb * sigma;
 
@@ -767,6 +780,7 @@ impl Engine {
                     global_cache.as_ref(),
                     &self.prior.diag_d,
                     &self.prior.low_rank_u,
+                    self.cfg.tau_het_sq,
                     self.cfg.disable_hierarchy,
                     d,
                 );
@@ -779,7 +793,7 @@ impl Engine {
                 (DecisionMode::Pass, SteerReason::None, prop_idx, 0.0)
             } else {
                 // Exact pairwise difference variance:
-                // sigma_diff = sqrt((phi* - phi_prop)^T A_eff^{-1} (phi* - phi_prop))
+                // sigma_diff = sqrt(hierarchical_var(phi* - phi_prop))
                 let sd = compute_diff_sigma(
                     &phis[best_idx][..d],
                     &phis[prop_idx][..d],
@@ -789,6 +803,7 @@ impl Engine {
                     global_cache.as_ref(),
                     &self.prior.diag_d,
                     &self.prior.low_rank_u,
+                    self.cfg.tau_het_sq,
                     self.cfg.disable_hierarchy,
                     d,
                 );
@@ -808,7 +823,8 @@ impl Engine {
             (DecisionMode::Pass, SteerReason::None, prop_idx, 0.0)
         };
 
-        // Allocate deterministic trace_id and perform exact epsilon-exploration over safe actions.
+        // Allocate deterministic trace_id and perform Boltzmann-UCB exploration with positivity
+        // floor over safe actions, logging the exact analytical behavior propensity pi_b(a|s).
         let trace_id = self.next_trace_id;
         self.next_trace_id = self.next_trace_id.saturating_add(1);
 
@@ -816,21 +832,60 @@ impl Engine {
         let eps = self.cfg.epsilon_explore;
         let (executed_idx, propensity, explored) =
             if mode != DecisionMode::Veto && eps > 0.0 && k_safe >= 2 {
-                let u_draw = uniform_f32(mix64(trace_id ^ 0x4b1d_7e23_9c05_11a7));
-                if u_draw < eps {
-                    let pick = ((mix64(trace_id ^ 0x8d2a_55f1_3310_4e9b) as usize) % k_safe)
-                        .min(k_safe - 1);
-                    let chosen = safe_indices[pick];
-                    let p = if chosen == recommended_idx {
-                        (1.0 - eps) + eps / (k_safe as f32)
-                    } else {
-                        eps / (k_safe as f32)
-                    };
-                    (chosen, p, chosen != recommended_idx)
-                } else {
-                    let p = (1.0 - eps) + eps / (k_safe as f32);
-                    (recommended_idx, p, false)
+                const UCB_BETA: f32 = 1.25;
+                const TAU_EXP: f32 = 0.30;
+                const GAMMA_FLOOR: f32 = 0.28;
+
+                let mut u_scores = Vec::with_capacity(k_safe);
+                let mut u_max = f32::NEG_INFINITY;
+                for &idx in &safe_indices {
+                    let u = evals[idx].q_hat + UCB_BETA * evals[idx].sigma;
+                    if u > u_max {
+                        u_max = u;
+                    }
+                    u_scores.push(u);
                 }
+                let mut exp_w = Vec::with_capacity(k_safe);
+                let mut sum_w = 0.0_f32;
+                for &u in &u_scores {
+                    let w = ((u - u_max) / TAU_EXP).clamp(-40.0, 0.0).exp();
+                    exp_w.push(w);
+                    sum_w += w;
+                }
+                let inv_sum = if sum_w > 0.0 { 1.0 / sum_w } else { 1.0 / (k_safe as f32) };
+                let floor_share = GAMMA_FLOOR / (k_safe as f32);
+                let mut q_probs = Vec::with_capacity(k_safe);
+                for &w in &exp_w {
+                    q_probs.push((1.0 - GAMMA_FLOOR) * (w * inv_sum) + floor_share);
+                }
+
+                let u_draw = uniform_f32(mix64(trace_id ^ 0x4b1d_7e23_9c05_11a7));
+                let chosen = if u_draw < eps {
+                    let u_cat = uniform_f32(mix64(trace_id ^ 0x8d2a_55f1_3310_4e9b));
+                    let mut cdf = 0.0_f32;
+                    let mut picked = safe_indices[k_safe - 1];
+                    for (pos, &prob) in q_probs.iter().enumerate() {
+                        cdf += prob;
+                        if u_cat < cdf {
+                            picked = safe_indices[pos];
+                            break;
+                        }
+                    }
+                    picked
+                } else {
+                    recommended_idx
+                };
+
+                let q_exec = safe_indices
+                    .iter()
+                    .position(|&idx| idx == chosen)
+                    .map_or(floor_share, |pos| q_probs[pos]);
+                let p = if chosen == recommended_idx {
+                    (1.0 - eps) + eps * q_exec
+                } else {
+                    eps * q_exec
+                };
+                (chosen, p, chosen != recommended_idx)
             } else {
                 (recommended_idx, 1.0_f32, false)
             };
@@ -1011,7 +1066,7 @@ impl Engine {
         }
 
         // Compute current prediction and TD error.
-        let (q_cur_val, td_error, effective_beta_e, drift_step_boost, episode_slots) = {
+        let (td_error, effective_beta_e, drift_step_boost, episode_slots) = {
             let ent = self
                 .arena
                 .get_mut(trace.entity_key)
@@ -1079,11 +1134,12 @@ impl Engine {
                 }
             }
 
-            (q_cur, delta, eff_beta, step_boost, ep_list)
+            (delta, eff_beta, step_boost, ep_list)
         };
 
         let is_catastrophic = input.catastrophic
-            || (reward <= self.cfg.catastrophic_threshold && q_cur_val <= 0.15);
+            || (self.cfg.catastrophic_threshold >= self.cfg.reward_min
+                && reward <= self.cfg.catastrophic_threshold);
 
         // 1. Update local entity DPLR precision and fast delta_theta with shrinkage + trust region.
         let past_global_credit = {
@@ -1225,11 +1281,13 @@ impl Engine {
                 reward,
                 input.error_sig,
                 now_s,
+                tick,
                 self.cfg.veto_ttl_secs,
                 self.cfg.veto_similarity_threshold,
             );
         } else if reward > 0.0 {
             self.domain_vetoes.record_positive(
+                entity_hash_64,
                 trace.action_hash,
                 trace.ternary_pos,
                 trace.ternary_neg,
@@ -1359,11 +1417,14 @@ impl Engine {
 
     fn apply_bump_version_in_memory(&mut self, entity_key: u128) -> Result<u32> {
         self.ensure_entity_loaded_key(entity_key)?;
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let bump_tick = self.access_clock;
         let ent = self
             .arena
             .get_mut(entity_key)
             .ok_or_else(|| BasalError::CorruptedData("missing loaded entity".into()))?;
         ent.context_version = ent.context_version.saturating_add(1);
+        ent.last_bump_tick = bump_tick;
         let new_ver = ent.context_version;
         entity_rehabilitate_on_version_bump(&mut ent.veto_slots, new_ver);
         ent.dirty = true;
@@ -1448,6 +1509,7 @@ impl Engine {
             .retain(|_, t| now_s.saturating_sub(t.created_unix_s) <= ttl);
         let trace_refs: Vec<&PendingTrace> = self.pending_traces.values().collect();
         write_pending_snapshot(paths, &self.cfg, &trace_refs)?;
+        write_ope_snapshot(paths, &self.cfg, &self.ope.samples_in_order())?;
 
         let new_gen = self.checkpoint_gen.saturating_add(1);
         write_global_snapshot(
@@ -1468,17 +1530,31 @@ impl Engine {
     }
 }
 
-/// Conjugate Bayesian precision fusion of entity likelihood variance `var_e` and
-/// global prior variance `var_g` plus irreducible entity heterogeneity `tau_het^2`.
+/// Exact variance of the hierarchical sum `Q_e(x) = (theta_g + delta_e)^T x` under
+/// `delta_e ~ N(0, tau_het_sq * I)`:
+///
+/// `sigma_eff^2(x) = var_g(x) + (var_e(x) * tau_het_sq * ||x||_2^2) / (var_e(x) + tau_het_sq * ||x||_2^2)`.
+///
+/// Limits:
+/// 1. Empty global + empty entity: strictly >= `var_e(x)` (never underestimates cold uncertainty).
+/// 2. Trained global (`var_g -> 0`) + new entity: approaches `<= tau_het_sq * ||x||_2^2`.
+/// 3. Trained global + trained entity (`var_e -> 0`): converges to `0`.
 #[inline]
-fn fuse_hierarchical_var(var_e: f32, var_g: f32, disable_hierarchy: bool) -> f32 {
-    if disable_hierarchy {
-        return var_e.max(1e-9);
-    }
-    const TAU_HET_SQ: f32 = 0.04;
-    let prior_var = (var_g + TAU_HET_SQ).max(1e-9);
+fn hierarchical_normal_var(
+    var_e: f32,
+    var_g: f32,
+    x_norm_sq: f32,
+    tau_het_sq: f32,
+    disable_hierarchy: bool,
+) -> f32 {
     let e_var = var_e.max(1e-9);
-    (e_var * prior_var) / (e_var + prior_var)
+    if disable_hierarchy {
+        return e_var;
+    }
+    let g_var = var_g.max(0.0);
+    let prior_delta_var = (tau_het_sq * x_norm_sq.max(1e-6)).max(1e-9);
+    let post_delta_var = (e_var * prior_delta_var) / (e_var + prior_delta_var);
+    (g_var + post_delta_var).max(1e-9)
 }
 
 /// Computes exact pairwise difference standard deviation via Woodbury identity on `phi_a - phi_b`.
@@ -1492,6 +1568,7 @@ fn compute_diff_sigma(
     global_cache: Option<&WoodburyCache>,
     global_diag: &[f32],
     global_u: &[f32],
+    tau_het_sq: f32,
     disable_hierarchy: bool,
     d: usize,
 ) -> f32 {
@@ -1504,7 +1581,8 @@ fn compute_diff_sigma(
         Some(gc) => gc.quad_form(global_diag, global_u, &diff[..d], d),
         None => 0.0,
     };
-    fuse_hierarchical_var(var_e, var_g, disable_hierarchy)
+    let diff_norm_sq = norm_sq(&diff[..d]);
+    hierarchical_normal_var(var_e, var_g, diff_norm_sq, tau_het_sq, disable_hierarchy)
         .max(1e-9)
         .sqrt()
 }

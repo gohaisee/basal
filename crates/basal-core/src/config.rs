@@ -21,6 +21,8 @@ pub struct EngineConfig {
     pub lambda_prior_global: f32,
     /// Lower floor on diagonal precision entries to guarantee strict positive definiteness.
     pub lambda_min: f32,
+    /// Prior heterogeneity variance `tau_het^2` for entity deviation `delta_e ~ N(0, tau_het^2 I)`.
+    pub tau_het_sq: f32,
     /// Per-entity learning rate multiplier on preconditioned natural step.
     pub eta_entity: f32,
     /// Global prior learning rate multiplier (slower than `eta_entity`).
@@ -51,7 +53,9 @@ pub struct EngineConfig {
     pub min_advantage_margin: f32,
     /// Exploration probability `epsilon_explore` for honest positivity and OPE (`0.0` = strictly deterministic).
     pub epsilon_explore: f32,
-    /// Reward threshold at or below which an outcome triggers 1-shot precedent veto.
+    /// Reward threshold at or below which an outcome auto-triggers 1-shot precedent veto
+    /// when `catastrophic_threshold >= reward_min`. Defaults to `-2.0` (disabled below
+    /// `reward_min = -1.0`) so noisy binary `+1 / -1` rewards require explicit `catastrophic: true`.
     pub catastrophic_threshold: f32,
     /// Ternary cosine similarity threshold for matching a precedent veto slot.
     pub veto_similarity_threshold: f32,
@@ -87,6 +91,7 @@ impl Default for EngineConfig {
             lambda_prior_entity: 1.5,
             lambda_prior_global: 1.5,
             lambda_min: 0.25,
+            tau_het_sq: 0.12,
             eta_entity: 1.0,
             eta_global: 0.85,
             shrink_mu: 0.012,
@@ -97,12 +102,12 @@ impl Default for EngineConfig {
             delta_max: 2.0,
             gamma: 0.95,
             td_lambda: 0.85,
-            z_alpha: 1.50,
+            z_alpha: 1.35,
             alpha_lcb: 1.0,
             alpha_ucb: 1.0,
             min_advantage_margin: 0.04,
             epsilon_explore: 0.04,
-            catastrophic_threshold: -0.8,
+            catastrophic_threshold: -2.0,
             veto_similarity_threshold: 0.70,
             veto_ttl_secs: 6 * 3600,
             pending_trace_ttl_secs: 72 * 3600,
@@ -139,6 +144,9 @@ impl EngineConfig {
         }
         if self.lambda_min <= 0.0 || !self.lambda_min.is_finite() {
             return Err(BasalError::InvalidConfig("lambda_min must be > 0"));
+        }
+        if self.tau_het_sq <= 0.0 || !self.tau_het_sq.is_finite() {
+            return Err(BasalError::InvalidConfig("tau_het_sq must be > 0"));
         }
         if self.lambda_prior_entity < self.lambda_min || self.lambda_prior_global < self.lambda_min {
             return Err(BasalError::InvalidConfig(

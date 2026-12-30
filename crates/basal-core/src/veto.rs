@@ -70,18 +70,24 @@ impl PrecedentVetoSlot {
     }
 }
 
-/// Shared domain-level precedent veto entry triggered only after `>= 2` independent entity failures.
+/// Shared domain-level precedent veto entry triggered only after `>= 2` independent entity failures
+/// and rehabilitated only after `>= 2` independent entity positive confirmations (or TTL expiry).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DomainVetoSlot {
     pub pos_mask: u64,
     pub neg_mask: u64,
     pub action_hash: u64,
     pub expires_unix_s: u64,
+    pub armed_tick: u64,
     pub first_entity_hash: u64,
     pub second_entity_hash: u64,
+    pub first_pos_entity_hash: u64,
+    pub second_pos_entity_hash: u64,
     pub error_sig: u32,
     pub independent_entities: u16,
     pub fail_count: u16,
+    pub positive_entities: u16,
+    pub positive_count: u16,
     pub worst_reward: f32,
 }
 
@@ -98,9 +104,13 @@ impl DomainVetoSlot {
         pos_mask: u64,
         neg_mask: u64,
         now_unix_s: u64,
+        entity_last_bump_tick: u64,
         sim_threshold: f32,
     ) -> bool {
         if !self.is_enforced() {
+            return false;
+        }
+        if entity_last_bump_tick >= self.armed_tick && self.armed_tick > 0 {
             return false;
         }
         if self.action_hash != action_hash || now_unix_s >= self.expires_unix_s {
@@ -141,11 +151,19 @@ impl DomainVetoPool {
         pos_mask: u64,
         neg_mask: u64,
         now_unix_s: u64,
+        entity_last_bump_tick: u64,
         sim_threshold: f32,
     ) -> bool {
-        self.slots
-            .iter()
-            .any(|s| s.matches(action_hash, pos_mask, neg_mask, now_unix_s, sim_threshold))
+        self.slots.iter().any(|s| {
+            s.matches(
+                action_hash,
+                pos_mask,
+                neg_mask,
+                now_unix_s,
+                entity_last_bump_tick,
+                sim_threshold,
+            )
+        })
     }
 
     /// Records a catastrophic failure from `entity_hash` into the shared domain pool.
@@ -159,6 +177,7 @@ impl DomainVetoPool {
         reward: f32,
         error_sig: u32,
         now_unix_s: u64,
+        armed_tick: u64,
         ttl_secs: u64,
         sim_threshold: f32,
     ) {
@@ -173,6 +192,7 @@ impl DomainVetoPool {
             {
                 slot.fail_count = slot.fail_count.saturating_add(1);
                 slot.expires_unix_s = expires;
+                slot.armed_tick = armed_tick;
                 if reward < slot.worst_reward {
                     slot.worst_reward = reward;
                 }
@@ -182,6 +202,11 @@ impl DomainVetoPool {
                     }
                     slot.independent_entities = slot.independent_entities.saturating_add(1);
                 }
+                // A fresh catastrophic failure resets partial positive rehabilitation progress.
+                slot.first_pos_entity_hash = 0;
+                slot.second_pos_entity_hash = 0;
+                slot.positive_entities = 0;
+                slot.positive_count = 0;
                 return;
             }
         }
@@ -193,18 +218,24 @@ impl DomainVetoPool {
             neg_mask,
             action_hash,
             expires_unix_s: expires,
+            armed_tick,
             first_entity_hash: entity_hash,
             second_entity_hash: 0,
+            first_pos_entity_hash: 0,
+            second_pos_entity_hash: 0,
             error_sig,
             independent_entities: 1,
             fail_count: 1,
+            positive_entities: 0,
+            positive_count: 0,
             worst_reward: reward,
         };
     }
 
-    /// Rehabilitates matching domain vetoes after repeated positive confirmations.
+    /// Rehabilitates matching domain vetoes only after `>= 2` independent entities confirm success.
     pub fn record_positive(
         &mut self,
+        entity_hash: u64,
         action_hash: u64,
         pos_mask: u64,
         neg_mask: u64,
@@ -218,8 +249,26 @@ impl DomainVetoPool {
                     || ternary_cosine(pos_mask, neg_mask, slot.pos_mask, slot.neg_mask)
                         >= rehab_thresh)
             {
-                slot.fail_count = 0;
-                slot.independent_entities = 0;
+                slot.positive_count = slot.positive_count.saturating_add(1);
+                if slot.first_pos_entity_hash == 0 {
+                    slot.first_pos_entity_hash = entity_hash;
+                    slot.positive_entities = 1;
+                } else if slot.first_pos_entity_hash != entity_hash
+                    && slot.second_pos_entity_hash != entity_hash
+                {
+                    if slot.second_pos_entity_hash == 0 {
+                        slot.second_pos_entity_hash = entity_hash;
+                    }
+                    slot.positive_entities = slot.positive_entities.saturating_add(1);
+                }
+                if slot.positive_entities >= 2 {
+                    slot.fail_count = 0;
+                    slot.independent_entities = 0;
+                    slot.first_pos_entity_hash = 0;
+                    slot.second_pos_entity_hash = 0;
+                    slot.positive_entities = 0;
+                    slot.positive_count = 0;
+                }
             }
         }
     }

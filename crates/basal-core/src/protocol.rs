@@ -45,6 +45,9 @@ pub fn config_from_json(json_str: &str) -> Result<EngineConfig> {
     if let Some(v) = val.get("catastrophic_threshold").and_then(JsonValue::as_f64) {
         cfg.catastrophic_threshold = v as f32;
     }
+    if let Some(v) = val.get("tau_het_sq").and_then(JsonValue::as_f64) {
+        cfg.tau_het_sq = v as f32;
+    }
     if let Some(v) = val.get("veto_ttl_secs").and_then(JsonValue::as_u64) {
         cfg.veto_ttl_secs = v;
     }

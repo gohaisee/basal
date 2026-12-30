@@ -50,6 +50,7 @@ impl EligibilityTraceMeta {
 pub struct EntityState {
     pub entity_key: u128,
     pub last_access_tick: u64,
+    pub last_bump_tick: u64,
     pub context_version: u32,
     pub updates: u32,
     pub decisions: u32,
@@ -81,6 +82,7 @@ impl EntityState {
         Self {
             entity_key,
             last_access_tick: 0,
+            last_bump_tick: 0,
             context_version: 1,
             updates: 0,
             decisions: 0,
