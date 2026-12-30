@@ -1137,7 +1137,7 @@ fn run_s6(quick: bool) {
                 }
                 times_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
             }
-            times_ms.sort_by(|a, b| a.total_cmp(b));
+            times_ms.sort_by(f64::total_cmp);
             hook_p50_ms = times_ms[times_ms.len() / 2];
             hook_p99_ms = times_ms[(times_ms.len() * 99) / 100];
             hook_tested = true;

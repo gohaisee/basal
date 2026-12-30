@@ -3,8 +3,8 @@
 
 use crate::config::EngineConfig;
 use crate::critic::{
-    ELIGIBILITY_RING_LEN, EntityState, GlobalPrior, MAX_D_MODEL, MAX_RANK_R, WoodburyCache,
-    dplr_fd_update, project_l2_ball,
+    EntityState, GlobalPrior, MAX_D_MODEL, MAX_RANK_R, WoodburyCache, dplr_fd_update,
+    project_l2_ball,
 };
 use crate::error::{BasalError, Result};
 use crate::features::{ActionCandidate, ContextInput, CrossFeatureEncoder};
@@ -1062,14 +1062,13 @@ impl Engine {
             let mut ep_list: Vec<(usize, f32)> = Vec::new();
             if is_episodic && input.terminal {
                 let mut active: Vec<(usize, u64)> = Vec::new();
-                for idx in 0..ELIGIBILITY_RING_LEN {
-                    let meta = &ent.trace_meta[idx];
+                for (idx, meta) in ent.trace_meta.iter().enumerate() {
                     if meta.is_active() && meta.episode_hash == trace.episode_hash {
                         active.push((idx, meta.trace_id));
                     }
                 }
                 // Sort newest -> oldest so lag k = 0 is terminal step, k = 5 is step 1.
-                active.sort_by(|a, b| b.1.cmp(&a.1));
+                active.sort_by_key(|a| std::cmp::Reverse(a.1));
                 let gl = self.cfg.gamma * self.cfg.td_lambda;
                 let mut w = 1.0_f32;
                 for (slot_idx, slot_trace_id) in active {
@@ -1178,9 +1177,9 @@ impl Engine {
                 }
 
                 // Clear completed episode traces after terminal credit assignment.
-                for idx in 0..ELIGIBILITY_RING_LEN {
-                    if ent.trace_meta[idx].episode_hash == trace.episode_hash {
-                        ent.trace_meta[idx].clear();
+                for meta in &mut ent.trace_meta {
+                    if meta.episode_hash == trace.episode_hash {
+                        meta.clear();
                     }
                 }
             }

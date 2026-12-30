@@ -477,8 +477,8 @@ pub fn read_global_snapshot(paths: &StoragePaths, cfg: &EngineConfig) -> Result<
     let slot_count = (r.read_u32()? as usize).min(DOMAIN_VETO_SLOTS);
     let mut pool = DomainVetoPool::new();
     pool.head = head % DOMAIN_VETO_SLOTS;
-    for i in 0..slot_count {
-        pool.slots[i] = DomainVetoSlot {
+    for slot in pool.slots.iter_mut().take(slot_count) {
+        *slot = DomainVetoSlot {
             pos_mask: r.read_u64()?,
             neg_mask: r.read_u64()?,
             action_hash: r.read_u64()?,

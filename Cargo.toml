@@ -14,8 +14,6 @@ edition = "2024"
 license = "MIT"
 authors = ["Nikita Bondarev"]
 repository = "https://github.com/gohaisee/basal"
-homepage = "https://gohaisee.github.io/basal/"
-rust-version = "1.89"
 
 [profile.release]
 opt-level = 3

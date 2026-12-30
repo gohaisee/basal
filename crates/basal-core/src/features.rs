@@ -378,7 +378,7 @@ pub fn quantize_ternary_64(v: &[f32; 64]) -> (u64, u64) {
     if non_zero == 0 {
         return (0, 0);
     }
-    mags.sort_by(|a, b| a.total_cmp(b));
+    mags.sort_by(f32::total_cmp);
     // Threshold at the 34th percentile of non-zero magnitudes -> retains top ~66%.
     let zero_count = 64 - non_zero;
     let skip = (non_zero / 3).min(non_zero.saturating_sub(1));
