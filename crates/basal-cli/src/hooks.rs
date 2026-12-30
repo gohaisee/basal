@@ -5,6 +5,9 @@
 //! - Zero prompt token tax on normal `Pass` turns (`{}`).
 //! - Exactly 1-time deny per `(session_id, step_fingerprint)` so parallel sessions are isolated
 //!   and an agent can never enter an infinite denial deadlock.
+//! - Parallel tool batch safety: tracks up to 32 in-flight tool calls by `call_id`
+//!   (`tool_use_id` / `toolCallId` / `call_id` / `id`), falling back to FIFO `action_id` matching
+//!   and finally the most recent in-flight entry.
 
 use basal_core::hash::fnv1a_64;
 use basal_core::json::{JsonValue, parse_json, write_json_str};
@@ -17,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
 const SESSION_HISTORY_CAP: usize = 12;
+const INFLIGHT_CAP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookFormat {
@@ -35,14 +39,21 @@ impl HookFormat {
     }
 }
 
+/// One in-flight tool invocation waiting for its matching `post-tool` callback.
+#[derive(Debug, Clone, Default)]
+struct InflightTrace {
+    call_id: String,
+    action_id: String,
+    trace_id: u64,
+}
+
 /// Persisted lightweight per-session hook state (isolated per `session_id` / `conversationId`).
 #[derive(Debug, Clone, Default)]
 struct SessionState {
     recent_actions: Vec<String>,
     recent_failures: Vec<String>,
     denied_fingerprints: Vec<u64>,
-    last_trace_id: u64,
-    last_action: String,
+    inflight: Vec<InflightTrace>,
     last_context_summary: String,
 }
 
@@ -74,19 +85,55 @@ impl SessionState {
             })
             .unwrap_or_default();
 
+        let mut inflight: Vec<InflightTrace> = val
+            .get("inflight")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let trace_id = item.get("trace_id").and_then(JsonValue::as_u64)?;
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let action_id = item
+                            .get("action_id")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        Some(InflightTrace {
+                            call_id,
+                            action_id,
+                            trace_id,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Backward compatibility with v1.0.0 session files storing scalar `last_trace_id`.
+        if inflight.is_empty()
+            && let Some(tid) = val.get("last_trace_id").and_then(JsonValue::as_u64)
+            && tid != 0
+        {
+            let action_id = val
+                .get("last_action")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_string();
+            inflight.push(InflightTrace {
+                call_id: String::new(),
+                action_id,
+                trace_id: tid,
+            });
+        }
+
         Self {
             recent_actions: read_strs("recent_actions"),
             recent_failures: read_strs("recent_failures"),
             denied_fingerprints,
-            last_trace_id: val
-                .get("last_trace_id")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            last_action: val
-                .get("last_action")
-                .and_then(JsonValue::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            inflight,
             last_context_summary: val
                 .get("last_context_summary")
                 .and_then(JsonValue::as_str)
@@ -108,18 +155,23 @@ impl SessionState {
                 .map(|fp| JsonValue::String(fp.to_string()))
                 .collect(),
         );
+        let inflight_arr = JsonValue::Array(
+            self.inflight
+                .iter()
+                .map(|it| {
+                    JsonValue::Object(vec![
+                        ("call_id".into(), JsonValue::String(it.call_id.clone())),
+                        ("action_id".into(), JsonValue::String(it.action_id.clone())),
+                        ("trace_id".into(), JsonValue::Number(it.trace_id as f64)),
+                    ])
+                })
+                .collect(),
+        );
         let obj = JsonValue::Object(vec![
             ("recent_actions".into(), to_arr(&self.recent_actions)),
             ("recent_failures".into(), to_arr(&self.recent_failures)),
             ("denied_fingerprints".into(), fps),
-            (
-                "last_trace_id".into(),
-                JsonValue::Number(self.last_trace_id as f64),
-            ),
-            (
-                "last_action".into(),
-                JsonValue::String(self.last_action.clone()),
-            ),
+            ("inflight".into(), inflight_arr),
             (
                 "last_context_summary".into(),
                 JsonValue::String(self.last_context_summary.clone()),
@@ -136,6 +188,39 @@ impl SessionState {
             let _ = fs::rename(&tmp, path);
         }
     }
+
+    fn push_inflight(&mut self, call_id: String, action_id: String, trace_id: u64) {
+        self.inflight.push(InflightTrace {
+            call_id,
+            action_id,
+            trace_id,
+        });
+        if self.inflight.len() > INFLIGHT_CAP {
+            let drop_n = self.inflight.len() - INFLIGHT_CAP;
+            self.inflight.drain(0..drop_n);
+        }
+    }
+
+    /// Pops the matching in-flight trace:
+    /// 1. Exact non-empty `call_id` match
+    /// 2. Earliest (FIFO) `action_id` match
+    /// 3. Last element fallback
+    fn take_inflight(&mut self, call_id: &str, action_id: &str) -> Option<InflightTrace> {
+        if !call_id.is_empty()
+            && let Some(idx) = self.inflight.iter().position(|it| it.call_id == call_id)
+        {
+            return Some(self.inflight.remove(idx));
+        }
+        if !action_id.is_empty()
+            && let Some(idx) = self
+                .inflight
+                .iter()
+                .position(|it| it.action_id == action_id)
+        {
+            return Some(self.inflight.remove(idx));
+        }
+        self.inflight.pop()
+    }
 }
 
 /// Runs `basal hook pre-tool`. Always prints valid JSON (`{}` on pass or fail-open) and exits 0.
@@ -144,11 +229,21 @@ pub fn run_pre_tool(state_dir: &Path, format: HookFormat, lock_timeout_ms: u64) 
         Some(v) => v,
         None => return "{}".to_string(),
     };
-    let detected = resolve_format(format, &payload);
-    let session_id = extract_session_id(&payload);
-    let cwd = extract_cwd(&payload);
+    run_pre_tool_value(state_dir, format, lock_timeout_ms, &payload)
+}
+
+fn run_pre_tool_value(
+    state_dir: &Path,
+    format: HookFormat,
+    lock_timeout_ms: u64,
+    payload: &JsonValue,
+) -> String {
+    let detected = resolve_format(format, payload);
+    let session_id = extract_session_id(payload);
+    let call_id = extract_call_id(payload);
+    let cwd = extract_cwd(payload);
     let entity_id = resolve_repo_entity(&cwd);
-    let (tool_name, command_or_target) = extract_tool_action(&payload);
+    let (tool_name, command_or_target) = extract_tool_action(payload);
     let action_id = normalize_action_key(&tool_name, &command_or_target);
 
     let cfg = EngineConfig {
@@ -163,25 +258,9 @@ pub fn run_pre_tool(state_dir: &Path, format: HookFormat, lock_timeout_ms: u64) 
     let sess_path = session_file_path(state_dir, &session_id);
     let mut sess = SessionState::load(&sess_path);
 
-    // Build stable context from repo entity + action target + distinct prior tools.
-    // Excluding self-repeats keeps the ternary veto fingerprint invariant when the agent retries
-    // the exact same failing command!
-    let prior_distinct: Vec<&str> = sess
-        .recent_actions
-        .iter()
-        .rev()
-        .filter(|a| a.as_str() != action_id)
-        .take(3)
-        .map(String::as_str)
-        .collect();
-    let context_text = if prior_distinct.is_empty() {
-        format!("repo:{entity_id} tool:{tool_name} target:{command_or_target}")
-    } else {
-        format!(
-            "repo:{entity_id} tool:{tool_name} target:{command_or_target} prev:{}",
-            prior_distinct.join(" ")
-        )
-    };
+    // Keep context strictly scoped to (repo, tool, command/target) so concurrent parallel
+    // sibling tools in a batch never shift the ternary veto fingerprint of a failing tool.
+    let context_text = format!("repo:{entity_id} tool:{tool_name} target:{command_or_target}");
     let repeat_fail_count = sess
         .recent_failures
         .iter()
@@ -207,8 +286,7 @@ pub fn run_pre_tool(state_dir: &Path, format: HookFormat, lock_timeout_ms: u64) 
         Err(_) => return "{}".to_string(),
     };
 
-    sess.last_trace_id = decision.trace_id;
-    sess.last_action = action_id.clone();
+    sess.push_inflight(call_id, action_id.clone(), decision.trace_id);
     sess.last_context_summary = context_text;
     sess.recent_actions.push(action_id.clone());
     if sess.recent_actions.len() > SESSION_HISTORY_CAP {
@@ -245,17 +323,26 @@ pub fn run_pre_tool(state_dir: &Path, format: HookFormat, lock_timeout_ms: u64) 
     "{}".to_string()
 }
 
-/// Runs `basal hook post-tool`. Records Outcome (+1.0 / -1.0) and bumps context_version after
-/// successful codegen or migration steps. Always returns `{}`.
+/// Runs `basal hook post-tool`. Records Outcome (+1.0 / -1.0) on the exact matched in-flight
+/// trace and bumps `context_version` after successful codegen or migration steps. Always returns `{}`.
 pub fn run_post_tool(state_dir: &Path, _format: HookFormat, lock_timeout_ms: u64) -> String {
     let payload = match read_capped_stdin() {
         Some(v) => v,
         None => return "{}".to_string(),
     };
-    let session_id = extract_session_id(&payload);
-    let cwd = extract_cwd(&payload);
+    run_post_tool_value(state_dir, lock_timeout_ms, &payload)
+}
+
+fn run_post_tool_value(
+    state_dir: &Path,
+    lock_timeout_ms: u64,
+    payload: &JsonValue,
+) -> String {
+    let session_id = extract_session_id(payload);
+    let call_id = extract_call_id(payload);
+    let cwd = extract_cwd(payload);
     let entity_id = resolve_repo_entity(&cwd);
-    let (tool_name, command_or_target) = extract_tool_action(&payload);
+    let (tool_name, command_or_target) = extract_tool_action(payload);
     let action_id = normalize_action_key(&tool_name, &command_or_target);
 
     let cfg = EngineConfig {
@@ -270,21 +357,29 @@ pub fn run_post_tool(state_dir: &Path, _format: HookFormat, lock_timeout_ms: u64
     let sess_path = session_file_path(state_dir, &session_id);
     let mut sess = SessionState::load(&sess_path);
 
-    let is_failure = detect_tool_failure(&payload);
+    let is_failure = detect_tool_failure(payload);
     let (reward, catastrophic) = if is_failure {
         (-1.0_f32, true)
     } else {
         (1.0_f32, false)
     };
 
-    if sess.last_trace_id != 0 {
+    let matched = sess.take_inflight(&call_id, &action_id);
+    let effective_action = matched
+        .as_ref()
+        .filter(|m| !m.action_id.is_empty())
+        .map_or(action_id.clone(), |m| m.action_id.clone());
+
+    if let Some(inflight) = matched
+        && inflight.trace_id != 0
+    {
         let _ = engine.outcome(OutcomeInput {
-            trace_id: sess.last_trace_id,
+            trace_id: inflight.trace_id,
             reward,
             terminal: is_failure,
             catastrophic,
             error_sig: if is_failure {
-                fnv1a_64(action_id.as_bytes()) as u32
+                fnv1a_64(effective_action.as_bytes()) as u32
             } else {
                 0
             },
@@ -293,18 +388,15 @@ pub fn run_post_tool(state_dir: &Path, _format: HookFormat, lock_timeout_ms: u64
     }
 
     if is_failure {
-        sess.recent_failures.push(action_id);
+        sess.recent_failures.push(effective_action);
         if sess.recent_failures.len() > SESSION_HISTORY_CAP {
             let drop_n = sess.recent_failures.len() - SESSION_HISTORY_CAP;
             sess.recent_failures.drain(0..drop_n);
         }
-    } else {
-        // Successful execution of a codegen/migration/fix command rehabilitates stale vetoes.
-        if is_rehabilitation_command(&command_or_target) {
-            let _ = engine.bump_context_version(&entity_id);
-            sess.recent_failures.clear();
-            sess.denied_fingerprints.clear();
-        }
+    } else if is_rehabilitation_command(&command_or_target) {
+        let _ = engine.bump_context_version(&entity_id);
+        sess.recent_failures.clear();
+        sess.denied_fingerprints.clear();
     }
 
     sess.save(&sess_path);
@@ -344,6 +436,19 @@ fn extract_session_id(payload: &JsonValue) -> String {
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("default-session")
+        .to_string()
+}
+
+/// Extracts per-invocation call ID across Claude Code (`tool_use_id`) and Antigravity
+/// (`toolCallId` / `call_id` / `id`) hook schemas.
+fn extract_call_id(payload: &JsonValue) -> String {
+    payload
+        .get("tool_use_id")
+        .or_else(|| payload.get("toolCallId"))
+        .or_else(|| payload.get("call_id"))
+        .or_else(|| payload.get("id"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
         .to_string()
 }
 
@@ -413,7 +518,6 @@ fn normalize_action_key(tool_name: &str, target: &str) -> String {
     if trimmed.is_empty() {
         return tool_name.to_lowercase();
     }
-    // Keep up to the first 3 whitespace tokens (UTF-8 char-safe) for stable action grouping.
     let head: Vec<&str> = trimmed.split_whitespace().take(3).collect();
     let compact = head.join(" ");
     let mut safe = String::with_capacity(compact.len().min(64));
@@ -511,4 +615,67 @@ fn format_deny_output(format: HookFormat, reason: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_batch_pre_post_matches_exact_call_id() {
+        let root = std::env::temp_dir().join(format!("basal-hook-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("demo-repo");
+        fs::create_dir_all(repo.join(".git")).expect("git dir");
+        let state = root.join("state");
+        let cwd = repo.to_str().expect("cwd");
+
+        // Parallel batch: pre(A, c1) -> pre(B, c2) -> post(A, c1, fail) -> post(B, c2, ok).
+        let pre_a = parse_json(&format!(
+            r#"{{"session_id":"batch-1","tool_use_id":"c1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+        ))
+        .expect("pre_a");
+        let pre_b = parse_json(&format!(
+            r#"{{"session_id":"batch-1","tool_use_id":"c2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}}}}"#
+        ))
+        .expect("pre_b");
+        let post_a_fail = parse_json(&format!(
+            r#"{{"session_id":"batch-1","tool_use_id":"c1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}},"exit_code":1}}"#
+        ))
+        .expect("post_a");
+        let post_b_ok = parse_json(&format!(
+            r#"{{"session_id":"batch-1","tool_use_id":"c2","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}},"exit_code":0}}"#
+        ))
+        .expect("post_b");
+
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_a), "{}");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_b), "{}");
+        assert_eq!(run_post_tool_value(&state, 200, &post_a_fail), "{}");
+        assert_eq!(run_post_tool_value(&state, 200, &post_b_ok), "{}");
+
+        // Retrying B must PASS (innocent tool was NOT vetoed!).
+        let pre_b_retry = parse_json(&format!(
+            r#"{{"session_id":"batch-1","tool_use_id":"c3","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git status"}}}}"#
+        ))
+        .expect("pre_b_retry");
+        assert_eq!(
+            run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_b_retry),
+            "{}",
+            "innocent parallel tool B must pass"
+        );
+
+        // Retrying A in a fresh session (or same session) MUST be denied by 1-shot veto!
+        let pre_a_retry = parse_json(&format!(
+            r#"{{"session_id":"batch-1","tool_use_id":"c4","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"go test ./..."}}}}"#
+        ))
+        .expect("pre_a_retry");
+        let deny_a = run_pre_tool_value(&state, HookFormat::Claude, 200, &pre_a_retry);
+        assert!(
+            deny_a.contains("deny"),
+            "failing tool A must be vetoed, got: {deny_a}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
