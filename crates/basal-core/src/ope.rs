@@ -88,6 +88,27 @@ impl OpeStore {
         self.samples.is_empty()
     }
 
+    /// Returns all logged samples in chronological order (oldest -> newest) for BSNP snapshots.
+    pub fn samples_in_order(&self) -> Vec<OpeSample> {
+        if self.samples.len() < self.capacity || self.head == 0 {
+            return self.samples.clone();
+        }
+        let split = self.head % self.samples.len();
+        let mut out = Vec::with_capacity(self.samples.len());
+        out.extend_from_slice(&self.samples[split..]);
+        out.extend_from_slice(&self.samples[..split]);
+        out
+    }
+
+    /// Replaces the in-memory ring buffer with checkpointed samples in chronological order.
+    pub fn load_samples(&mut self, samples: Vec<OpeSample>) {
+        self.samples.clear();
+        self.head = 0;
+        for s in samples {
+            self.push(s);
+        }
+    }
+
     /// Evaluates `basal`'s deterministic target policy `pi_e` (`recommended`) against the
     /// `Always-Proposed (LLM Default)` baseline `pi_0` (`proposed`) using SN-Switch-DR.
     pub fn audit(&self, min_samples: usize, min_ess: f32) -> OpeReport {
@@ -163,10 +184,11 @@ impl OpeStore {
             };
         }
 
-        // Adaptive switch threshold: preserves exact unbiasedness for nominal uniform exploration
-        // weights `K / epsilon`, while switching extreme outlier weights to the direct model.
-        let nominal_max_w = f64::from(max_k_safe) / f64::from(min_pos_eps.max(1e-4));
-        let switch_tau = (nominal_max_w * 2.5).max(50.0);
+        // Adaptive switch threshold accounting for Boltzmann-UCB positivity floor (`gamma_floor = 0.28`):
+        // preserves exact unbiasedness for nominal exploration weights `K / (0.28 * epsilon)`,
+        // while switching only extreme propensity anomalies to the direct model.
+        let nominal_max_w = f64::from(max_k_safe) / (0.28 * f64::from(min_pos_eps.max(1e-4)));
+        let switch_tau = (nominal_max_w * 2.5).max(100.0);
 
         let mut sum_we = 0.0_f64;
         let mut sum_we_sq = 0.0_f64;

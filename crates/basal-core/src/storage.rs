@@ -10,6 +10,8 @@ use crate::error::{BasalError, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::hash::{crc32_ieee, fnv1a_64};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::ope::OpeSample;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::veto::{DOMAIN_VETO_SLOTS, DomainVetoPool, DomainVetoSlot, PrecedentVetoSlot};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File, OpenOptions};
@@ -29,7 +31,7 @@ const BSNP_MAGIC: &[u8; 4] = b"BSNP";
 #[cfg(not(target_arch = "wasm32"))]
 const BWAL_MAGIC: &[u8; 4] = b"BWAL";
 #[cfg(not(target_arch = "wasm32"))]
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 /// BWAL header size: magic(4) + version(4) + d_model(4) + rank_r(4) + checkpoint_gen(8) = 24 bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub const BWAL_HEADER_LEN: u64 = 24;
@@ -211,6 +213,7 @@ pub struct StoragePaths {
     pub root: PathBuf,
     pub global_bsnp: PathBuf,
     pub pending_bsnp: PathBuf,
+    pub ope_bsnp: PathBuf,
     pub journal_bwal: PathBuf,
     pub shards_dir: PathBuf,
 }
@@ -222,6 +225,7 @@ impl StoragePaths {
             root: root.to_path_buf(),
             global_bsnp: root.join("global.bsnp"),
             pending_bsnp: root.join("pending.bsnp"),
+            ope_bsnp: root.join("ope.bsnp"),
             journal_bwal: root.join("journal.bwal"),
             shards_dir: root.join("shards"),
         }
@@ -439,11 +443,16 @@ pub fn write_global_snapshot(
         push_u64(&mut out, slot.neg_mask);
         push_u64(&mut out, slot.action_hash);
         push_u64(&mut out, slot.expires_unix_s);
+        push_u64(&mut out, slot.armed_tick);
         push_u64(&mut out, slot.first_entity_hash);
         push_u64(&mut out, slot.second_entity_hash);
+        push_u64(&mut out, slot.first_pos_entity_hash);
+        push_u64(&mut out, slot.second_pos_entity_hash);
         push_u32(&mut out, slot.error_sig);
         push_u16(&mut out, slot.independent_entities);
         push_u16(&mut out, slot.fail_count);
+        push_u16(&mut out, slot.positive_entities);
+        push_u16(&mut out, slot.positive_count);
         push_f32(&mut out, slot.worst_reward);
     }
     let finalized = finalize_bsnp(out);
@@ -483,11 +492,16 @@ pub fn read_global_snapshot(paths: &StoragePaths, cfg: &EngineConfig) -> Result<
             neg_mask: r.read_u64()?,
             action_hash: r.read_u64()?,
             expires_unix_s: r.read_u64()?,
+            armed_tick: r.read_u64()?,
             first_entity_hash: r.read_u64()?,
             second_entity_hash: r.read_u64()?,
+            first_pos_entity_hash: r.read_u64()?,
+            second_pos_entity_hash: r.read_u64()?,
             error_sig: r.read_u32()?,
             independent_entities: r.read_u16()?,
             fail_count: r.read_u16()?,
+            positive_entities: r.read_u16()?,
+            positive_count: r.read_u16()?,
             worst_reward: r.read_f32()?,
         };
     }
@@ -517,6 +531,7 @@ pub fn read_global_checkpoint_gen(paths: &StoragePaths, cfg: &EngineConfig) -> R
 fn encode_entity(e: &EntityState, out: &mut Vec<u8>) {
     push_u128(out, e.entity_key);
     push_u64(out, e.last_access_tick);
+    push_u64(out, e.last_bump_tick);
     push_u32(out, e.context_version);
     push_u32(out, e.updates);
     push_u32(out, e.decisions);
@@ -556,6 +571,7 @@ fn decode_entity(r: &mut BinReader<'_>, cfg: &EngineConfig) -> Result<EntityStat
     let entity_key = r.read_u128()?;
     let mut e = EntityState::new(entity_key, cfg.d_model, cfg.rank_r, cfg.lambda_prior_entity);
     e.last_access_tick = r.read_u64()?;
+    e.last_bump_tick = r.read_u64()?;
     e.context_version = r.read_u32()?;
     e.updates = r.read_u32()?;
     e.decisions = r.read_u32()?;
@@ -739,6 +755,74 @@ pub fn read_pending_snapshot(
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(decode_pending_trace(&mut r, cfg.d_model)?);
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// OPE Ring Snapshot (`ope.bsnp`)
+// ============================================================================
+
+pub fn write_ope_snapshot(
+    paths: &StoragePaths,
+    cfg: &EngineConfig,
+    samples: &[OpeSample],
+) -> Result<()> {
+    let mut out = begin_bsnp_header(cfg);
+    push_u32(&mut out, samples.len() as u32);
+    for s in samples {
+        push_f32(&mut out, s.propensity);
+        push_f32(&mut out, s.epsilon_at_decide);
+        push_u16(&mut out, s.num_safe_candidates);
+        let mut flags = 0_u8;
+        if s.executed_is_recommended {
+            flags |= 1 << 0;
+        }
+        if s.executed_is_proposed {
+            flags |= 1 << 1;
+        }
+        if s.recommended_is_proposed {
+            flags |= 1 << 2;
+        }
+        out.push(flags);
+        push_f32(&mut out, s.reward);
+        push_f32(&mut out, s.q_hat_executed);
+        push_f32(&mut out, s.q_hat_recommended);
+        push_f32(&mut out, s.q_hat_proposed);
+    }
+    let finalized = finalize_bsnp(out);
+    atomic_write_file(&paths.ope_bsnp, &finalized)
+}
+
+pub fn read_ope_snapshot(paths: &StoragePaths, cfg: &EngineConfig) -> Result<Vec<OpeSample>> {
+    if !paths.ope_bsnp.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(&paths.ope_bsnp)?;
+    let mut r = verify_and_read_bsnp_header(&bytes, cfg)?;
+    let count = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let propensity = r.read_f32()?;
+        let epsilon_at_decide = r.read_f32()?;
+        let num_safe_candidates = r.read_u16()?;
+        let flags = r.read_u8()?;
+        let reward = r.read_f32()?;
+        let q_hat_executed = r.read_f32()?;
+        let q_hat_recommended = r.read_f32()?;
+        let q_hat_proposed = r.read_f32()?;
+        out.push(OpeSample {
+            propensity,
+            epsilon_at_decide,
+            num_safe_candidates,
+            executed_is_recommended: (flags & (1 << 0)) != 0,
+            executed_is_proposed: (flags & (1 << 1)) != 0,
+            recommended_is_proposed: (flags & (1 << 2)) != 0,
+            reward,
+            q_hat_executed,
+            q_hat_recommended,
+            q_hat_proposed,
+        });
     }
     Ok(out)
 }
@@ -1002,6 +1086,6 @@ fn decode_wal_payload(rec_type: u8, payload: &[u8], expected_d: usize) -> Result
 #[cfg(not(target_arch = "wasm32"))]
 pub use disk::{
     append_wal_record, init_or_verify_wal, read_global_checkpoint_gen, read_global_snapshot,
-    read_pending_snapshot, read_shard, replay_wal_from, reset_wal, write_global_snapshot,
-    write_pending_snapshot, write_shard,
+    read_ope_snapshot, read_pending_snapshot, read_shard, replay_wal_from, reset_wal,
+    write_global_snapshot, write_ope_snapshot, write_pending_snapshot, write_shard,
 };
