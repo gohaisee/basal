@@ -21,6 +21,7 @@ use basal_core::json::{JsonValue, parse_json, write_json_str};
 use basal_core::{
     ActionCandidate, ContextInput, DecisionMode, Engine, EngineConfig, OutcomeInput,
 };
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,10 +63,10 @@ struct InflightTrace {
 struct SessionState {
     recent_actions: Vec<String>,
     recent_failures: Vec<String>,
-    denied_fingerprints: Vec<u64>,
+    denied_fingerprints: Vec<String>,
     inflight: Vec<InflightTrace>,
     last_context_summary: String,
-    workspace_fingerprint: u64,
+    workspace_fingerprints: BTreeMap<String, u64>,
 }
 
 impl SessionState {
@@ -91,7 +92,7 @@ impl SessionState {
             .and_then(JsonValue::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
                     .collect()
             })
             .unwrap_or_default();
@@ -140,11 +141,14 @@ impl SessionState {
             });
         }
 
-        let workspace_fingerprint = val
-            .get("workspace_fingerprint")
-            .and_then(JsonValue::as_str)
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let mut workspace_fingerprints = BTreeMap::new();
+        if let Some(JsonValue::Object(entries)) = val.get("workspace_fingerprints") {
+            for (k, v) in entries {
+                if let Some(fp) = v.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                    workspace_fingerprints.insert(k.clone(), fp);
+                }
+            }
+        }
 
         Self {
             recent_actions: read_strs("recent_actions"),
@@ -156,8 +160,16 @@ impl SessionState {
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            workspace_fingerprint,
+            workspace_fingerprints,
         }
+    }
+
+    fn clear_entity_failures(&mut self, entity_id: &str) {
+        let prefix = format!("{entity_id}|");
+        self.recent_failures
+            .retain(|f| !f.starts_with(&prefix) && f.contains('|'));
+        self.denied_fingerprints
+            .retain(|d| !d.starts_with(&prefix) && d.contains('|'));
     }
 
     fn save(&self, path: &Path) {
@@ -167,12 +179,7 @@ impl SessionState {
         let to_arr = |v: &[String]| -> JsonValue {
             JsonValue::Array(v.iter().map(|s| JsonValue::String(s.clone())).collect())
         };
-        let fps = JsonValue::Array(
-            self.denied_fingerprints
-                .iter()
-                .map(|fp| JsonValue::String(fp.to_string()))
-                .collect(),
-        );
+        let fps = to_arr(&self.denied_fingerprints);
         let inflight_arr = JsonValue::Array(
             self.inflight
                 .iter()
@@ -185,6 +192,12 @@ impl SessionState {
                 })
                 .collect(),
         );
+        let ws_fps = JsonValue::Object(
+            self.workspace_fingerprints
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.to_string())))
+                .collect(),
+        );
         let obj = JsonValue::Object(vec![
             ("recent_actions".into(), to_arr(&self.recent_actions)),
             ("recent_failures".into(), to_arr(&self.recent_failures)),
@@ -194,10 +207,7 @@ impl SessionState {
                 "last_context_summary".into(),
                 JsonValue::String(self.last_context_summary.clone()),
             ),
-            (
-                "workspace_fingerprint".into(),
-                JsonValue::String(self.workspace_fingerprint.to_string()),
-            ),
+            ("workspace_fingerprints".into(), ws_fps),
         ]);
         let tmp = path.with_extension("json.tmp");
         if let Ok(mut f) = OpenOptions::new()
@@ -287,31 +297,40 @@ fn run_pre_tool_value(
     let sess_path = session_file_path(state_dir, &session_id);
     let mut sess = SessionState::load(&sess_path);
 
-    // Auto-rehabilitate if any file in the repository changed since the last observation
-    // (covers TDD loops: failing test -> edit/script/generator -> re-run test).
+    // Auto-rehabilitate if any file in THIS repository (`entity_id`) changed since the last
+    // observation (covers TDD loops without cross-contaminating sibling repos in multi-repo sessions).
     let cur_fp = compute_workspace_fingerprint(&repo_root);
     if cur_fp != 0 {
-        if sess.workspace_fingerprint != 0 && sess.workspace_fingerprint != cur_fp {
+        let prev_fp = sess
+            .workspace_fingerprints
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(0);
+        if prev_fp != 0 && prev_fp != cur_fp {
             let _ = engine.bump_context_version(&entity_id);
-            sess.recent_failures.clear();
-            sess.denied_fingerprints.clear();
+            sess.clear_entity_failures(&entity_id);
         }
-        sess.workspace_fingerprint = cur_fp;
+        sess.workspace_fingerprints.insert(entity_id.clone(), cur_fp);
     }
 
     // Keep context strictly scoped to (repo, tool, canonical target) so concurrent parallel
     // sibling tools never shift the ternary veto fingerprint, while cosmetic flags (`-v`,
     // `--verbose`, `--color=*`, `--nocapture`, `-count=1`) map to the exact same fingerprint.
     let context_text = format!("repo:{entity_id} tool:{tool_name} target:{canonical_target}");
+    let scoped_action = format!("{entity_id}|{action_id}");
     let repeat_fail_count = sess
         .recent_failures
         .iter()
-        .filter(|f| f.as_str() == action_id)
+        .filter(|f| f.as_str() == scoped_action || f.as_str() == action_id)
         .count();
 
-    // Fingerprint for strict 1-time deny per (session_id, step_fingerprint).
+    // Fingerprint for strict 1-time deny per (session_id, entity_id, step_fingerprint).
     let step_fp = fnv1a_64(format!("{entity_id}|{action_id}|{context_text}").as_bytes());
-    let already_denied = sess.denied_fingerprints.contains(&step_fp);
+    let scoped_step_fp = format!("{entity_id}|{step_fp}");
+    let already_denied = sess
+        .denied_fingerprints
+        .iter()
+        .any(|d| d == &scoped_step_fp || d == &step_fp.to_string());
 
     let candidates = [ActionCandidate {
         action_id: &action_id,
@@ -341,7 +360,7 @@ fn run_pre_tool_value(
     let is_thrashing = repeat_fail_count >= 2 || (repeat_fail_count >= 1 && q_hat < -0.45);
 
     if (is_veto || is_thrashing) && !already_denied {
-        sess.denied_fingerprints.push(step_fp);
+        sess.denied_fingerprints.push(scoped_step_fp);
         if sess.denied_fingerprints.len() > 64 {
             sess.denied_fingerprints.remove(0);
         }
@@ -438,30 +457,34 @@ fn run_post_tool_value(
     }
 
     let cur_fp = compute_workspace_fingerprint(&repo_root);
-    let workspace_changed =
-        cur_fp != 0 && sess.workspace_fingerprint != 0 && cur_fp != sess.workspace_fingerprint;
+    let prev_fp = sess
+        .workspace_fingerprints
+        .get(&entity_id)
+        .copied()
+        .unwrap_or(0);
+    let workspace_changed = cur_fp != 0 && prev_fp != 0 && cur_fp != prev_fp;
 
     if is_failure {
-        sess.recent_failures.push(effective_action);
+        sess.recent_failures
+            .push(format!("{entity_id}|{effective_action}"));
         if sess.recent_failures.len() > SESSION_HISTORY_CAP {
             let drop_n = sess.recent_failures.len() - SESSION_HISTORY_CAP;
             sess.recent_failures.drain(0..drop_n);
         }
         if cur_fp != 0 {
-            sess.workspace_fingerprint = cur_fp;
+            sess.workspace_fingerprints.insert(entity_id.clone(), cur_fp);
         }
     } else if is_mutating_file_tool(&tool_name)
         || is_rehabilitation_command(&command_or_target)
         || workspace_changed
     {
         let _ = engine.bump_context_version(&entity_id);
-        sess.recent_failures.clear();
-        sess.denied_fingerprints.clear();
+        sess.clear_entity_failures(&entity_id);
         if cur_fp != 0 {
-            sess.workspace_fingerprint = cur_fp;
+            sess.workspace_fingerprints.insert(entity_id.clone(), cur_fp);
         }
-    } else if cur_fp != 0 && sess.workspace_fingerprint == 0 {
-        sess.workspace_fingerprint = cur_fp;
+    } else if cur_fp != 0 && prev_fp == 0 {
+        sess.workspace_fingerprints.insert(entity_id.clone(), cur_fp);
     }
 
     sess.save(&sess_path);
@@ -568,12 +591,59 @@ fn resolve_path_against(cwd: &Path, raw: &str) -> PathBuf {
     if p.is_absolute() { p } else { cwd.join(p) }
 }
 
+fn strip_shell_quotes(tok: &str) -> &str {
+    tok.trim().trim_matches('"').trim_matches('\'')
+}
+
+fn path_basename(raw: &str) -> &str {
+    let clean = strip_shell_quotes(raw).trim_end_matches('/');
+    clean.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(clean)
+}
+
 fn extract_shell_hint_dir(cwd: &Path, cmd: &str) -> Option<PathBuf> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // Check leading `cd <dir>` before `&&` or `;`.
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+
+    // Priority 1: explicit target path flags (`--service <dir>`, `--repo <dir>`, `--dir <dir>`, `--cwd <dir>`).
+    // Checked before leading `cd` so `cd ~/GolangProjects && go-verify.sh --service ~/GolangProjects/svc`
+    // resolves to `svc` instead of the umbrella workspace root.
+    for i in 0..toks.len() {
+        let tok = strip_shell_quotes(toks[i]);
+        for prefix in ["--service=", "--repo=", "--dir=", "--cwd="] {
+            if let Some(val) = tok.strip_prefix(prefix) {
+                let clean = strip_shell_quotes(val);
+                if !clean.is_empty() {
+                    return Some(resolve_path_against(cwd, clean));
+                }
+            }
+        }
+        if matches!(tok, "--service" | "--repo" | "--dir" | "--cwd")
+            && let Some(&next) = toks.get(i + 1)
+        {
+            let clean = strip_shell_quotes(next);
+            if !clean.is_empty() && !clean.starts_with('-') {
+                return Some(resolve_path_against(cwd, clean));
+            }
+        }
+    }
+
+    // Priority 2: `git -C <dir>` or general `-C <dir>` anywhere in the command tokens.
+    for i in 0..toks.len() {
+        let tok = strip_shell_quotes(toks[i]);
+        if tok == "-C"
+            && let Some(&dir_tok) = toks.get(i + 1)
+        {
+            let clean = strip_shell_quotes(dir_tok);
+            if !clean.is_empty() && !clean.starts_with('-') {
+                return Some(resolve_path_against(cwd, clean));
+            }
+        }
+    }
+
+    // Priority 3: leading `cd <dir>` before `&&` or `;`.
     let first_seg = trimmed
         .split("&&")
         .next()
@@ -583,22 +653,24 @@ fn extract_shell_hint_dir(cwd: &Path, cmd: &str) -> Option<PathBuf> {
         .unwrap_or(trimmed)
         .trim();
     if let Some(rest) = first_seg.strip_prefix("cd ") {
-        let dir_tok = rest.split_whitespace().next().unwrap_or("");
+        let dir_tok = strip_shell_quotes(rest.split_whitespace().next().unwrap_or(""));
         if !dir_tok.is_empty() && dir_tok != "-" {
             return Some(resolve_path_against(cwd, dir_tok));
         }
     }
-    // Check `git -C <dir>` anywhere in the command tokens.
-    let toks: Vec<&str> = trimmed.split_whitespace().collect();
-    for i in 0..toks.len() {
-        if toks[i] == "git"
-            && toks.get(i + 1) == Some(&"-C")
-            && let Some(&dir_tok) = toks.get(i + 2)
-            && !dir_tok.is_empty()
-        {
-            return Some(resolve_path_against(cwd, dir_tok));
+
+    // Priority 4: env-style target path assignments (`REPO=<dir>`, `SVC=<dir>`, `SERVICE_DIR=<dir>`).
+    for tok in &toks {
+        for prefix in ["REPO=", "SVC=", "SERVICE_DIR="] {
+            if let Some(val) = tok.strip_prefix(prefix) {
+                let clean = strip_shell_quotes(val);
+                if !clean.is_empty() {
+                    return Some(resolve_path_against(cwd, clean));
+                }
+            }
         }
     }
+
     None
 }
 
@@ -916,10 +988,56 @@ fn normalize_action_key(tool_name: &str, canonical_target: &str) -> String {
     if trimmed.is_empty() {
         return tool_name.to_lowercase();
     }
-    let head: Vec<&str> = trimmed.split_whitespace().take(3).collect();
-    let compact = head.join(" ");
-    let mut safe = String::with_capacity(compact.len().min(64));
-    for ch in compact.chars().take(64) {
+    let compact = if is_shell_tool(tool_name) {
+        let toks: Vec<&str> = trimmed.split_whitespace().collect();
+        // Skip leading `KEY=VAL` env assignments (e.g. `GOWORK=off`, `CGO_ENABLED=1`) so they
+        // do not consume the command budget and hide the actual executable or target argument.
+        let mut start = 0_usize;
+        while start < toks.len() && toks[start].contains('=') && !toks[start].starts_with('-') {
+            start += 1;
+        }
+        let slice = if start < toks.len() {
+            &toks[start..]
+        } else {
+            &toks[..]
+        };
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let mut expect_path_val = false;
+        for (idx, &raw) in slice.iter().take(4).enumerate() {
+            let tok = strip_shell_quotes(raw);
+            if idx == 0 {
+                parts.push(path_basename(tok).to_string());
+                continue;
+            }
+            if expect_path_val {
+                parts.push(path_basename(tok).to_string());
+                expect_path_val = false;
+                continue;
+            }
+            let mut handled_eq = false;
+            for prefix in ["--service=", "--repo=", "--dir=", "--cwd="] {
+                if let Some(val) = tok.strip_prefix(prefix) {
+                    parts.push(format!("{prefix}{}", path_basename(val)));
+                    handled_eq = true;
+                    break;
+                }
+            }
+            if handled_eq {
+                continue;
+            }
+            if matches!(tok, "--service" | "--repo" | "--dir" | "--cwd" | "-C") {
+                expect_path_val = true;
+            }
+            parts.push(tok.to_string());
+        }
+        parts.join(" ")
+    } else {
+        let head: Vec<&str> = trimmed.split_whitespace().take(3).collect();
+        head.join(" ")
+    };
+
+    let mut safe = String::with_capacity(compact.len().min(80));
+    for ch in compact.chars().take(80) {
         safe.push(ch);
     }
     format!("{}:{}", tool_name.to_lowercase(), safe)
@@ -1350,6 +1468,95 @@ mod tests {
             run_pre_tool_value(&state, HookFormat::Auto, 200, &pre4),
             "{}",
             "Antigravity edit_file must auto-rehabilitate veto"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_service_go_verify_isolated_from_umbrella_cwd() {
+        let root = std::env::temp_dir().join(format!("basal-xsvc-v112-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let umbrella = root.join("umbrella");
+        let svc_a = umbrella.join("payments-wt");
+        let svc_b = umbrella.join("chat-wt");
+        fs::create_dir_all(svc_a.join(".git")).expect("git a");
+        fs::create_dir_all(svc_b.join(".git")).expect("git b");
+        fs::write(svc_a.join("main.go"), "package main\nfunc main() {}\n").expect("write a");
+        fs::write(svc_b.join("main.go"), "package main\nfunc main() {}\n").expect("write b");
+        let state = root.join("state");
+
+        let umb_s = umbrella.to_str().expect("umb");
+        let a_s = svc_a.to_str().expect("svc_a");
+        let b_s = svc_b.to_str().expect("svc_b");
+
+        let cmd_a = format!("GOWORK=off ~/.gemini/config/scripts/go-verify.sh --service {a_s}");
+        let cmd_b = format!("GOWORK=off ~/.gemini/config/scripts/go-verify.sh --service {b_s}");
+
+        // 1. Failing go-verify on svc_a from umbrella cwd (no .git in umbrella).
+        let pre_a1 = parse_json(&format!(
+            r#"{{"conversationId":"ag-xsvc","cwd":"{umb_s}","workspacePaths":["{umb_s}"],"toolCall":{{"id":"c1","name":"run_command","args":{{"CommandLine":"{cmd_a}"}}}}}}"#
+        ))
+        .expect("pre_a1");
+        let post_a1 = parse_json(&format!(
+            r#"{{"conversationId":"ag-xsvc","cwd":"{umb_s}","workspacePaths":["{umb_s}"],"error":"exit status 1","toolCall":{{"id":"c1","name":"run_command","args":{{"CommandLine":"{cmd_a}"}}}}}}"#
+        ))
+        .expect("post_a1");
+        assert_eq!(run_pre_tool_value(&state, HookFormat::Auto, 200, &pre_a1), "{}");
+        assert_eq!(run_post_tool_value(&state, 200, &post_a1), "{}");
+
+        // 2. Running go-verify on sibling svc_b MUST NOT be vetoed (0 cross-service false deny!).
+        let pre_b1 = parse_json(&format!(
+            r#"{{"conversationId":"ag-xsvc","cwd":"{umb_s}","workspacePaths":["{umb_s}"],"toolCall":{{"id":"c2","name":"run_command","args":{{"CommandLine":"{cmd_b}"}}}}}}"#
+        ))
+        .expect("pre_b1");
+        assert_eq!(
+            run_pre_tool_value(&state, HookFormat::Auto, 200, &pre_b1),
+            "{}",
+            "failure in svc_a must never veto sibling svc_b"
+        );
+
+        // 3. Blind repeat on svc_a without editing svc_a MUST still trigger 1-time deny.
+        let pre_a2 = parse_json(&format!(
+            r#"{{"conversationId":"ag-xsvc","cwd":"{umb_s}","workspacePaths":["{umb_s}"],"toolCall":{{"id":"c3","name":"run_command","args":{{"CommandLine":"{cmd_a}"}}}}}}"#
+        ))
+        .expect("pre_a2");
+        let deny_a = run_pre_tool_value(&state, HookFormat::Auto, 200, &pre_a2);
+        let deny_val = parse_json(&deny_a).expect("deny json");
+        assert_eq!(
+            deny_val.get("decision").and_then(JsonValue::as_str),
+            Some("deny"),
+            "blind retry on svc_a must still deny, got: {deny_a}"
+        );
+
+        // 4. Verify `--service=<path>` form also extracts distinct repo & action keys.
+        let cmd_a_eq = format!("GOWORK=off /opt/scripts/go-verify.sh --service={a_s}");
+        let cmd_b_eq = format!("GOWORK=off /opt/scripts/go-verify.sh --service={b_s}");
+        assert_ne!(
+            normalize_action_key("run_command", &cmd_a_eq),
+            normalize_action_key("run_command", &cmd_b_eq)
+        );
+        assert_eq!(
+            extract_shell_hint_dir(&umbrella, &cmd_b_eq),
+            Some(svc_b.clone())
+        );
+
+        // 5. Editing svc_a auto-rehabilitates svc_a.
+        let post_a2 = parse_json(&format!(
+            r#"{{"conversationId":"ag-xsvc","cwd":"{umb_s}","workspacePaths":["{umb_s}"],"error":"exit status 1","toolCall":{{"id":"c3","name":"run_command","args":{{"CommandLine":"{cmd_a}"}}}}}}"#
+        ))
+        .expect("post_a2");
+        assert_eq!(run_post_tool_value(&state, 200, &post_a2), "{}");
+        fs::write(svc_a.join("main.go"), "package main\nfunc main() { println(42) }\n")
+            .expect("edit a");
+        let pre_a3 = parse_json(&format!(
+            r#"{{"conversationId":"ag-xsvc","cwd":"{umb_s}","workspacePaths":["{umb_s}"],"toolCall":{{"id":"c4","name":"run_command","args":{{"CommandLine":"{cmd_a}"}}}}}}"#
+        ))
+        .expect("pre_a3");
+        assert_eq!(
+            run_pre_tool_value(&state, HookFormat::Auto, 200, &pre_a3),
+            "{}",
+            "editing svc_a must auto-rehabilitate svc_a veto"
         );
 
         let _ = fs::remove_dir_all(&root);

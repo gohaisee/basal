@@ -1,4 +1,4 @@
-/* basal C-ABI v1.1.1 */
+/* basal C-ABI v1.1.2 */
 #ifndef BASAL_H
 #define BASAL_H
 
